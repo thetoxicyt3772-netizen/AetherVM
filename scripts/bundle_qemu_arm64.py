@@ -39,9 +39,15 @@ MIRRORS = [
 ]
 
 ROOT_PACKAGES_BY_VARIANT = {
-    "headless": ["qemu-system-aarch64-headless", "edk2-aarch64"],
-    "full": ["qemu-system-aarch64", "edk2-aarch64"],
+    "headless": ["qemu-system-aarch64-headless", "qemu-common"],
+    "full": ["qemu-system-aarch64", "qemu-common"],
 }
+
+# Fallback official Ubuntu/Debian EFI firmware package if Termux qemu-common omits .fd files.
+DEBIAN_QEMU_EFI_FALLBACK_URLS = [
+    "http://ports.ubuntu.com/pool/main/e/edk2/qemu-efi-aarch64_2024.02-2ubuntu0.4_all.deb",
+    "http://ftp.debian.org/debian/pool/main/e/edk2/qemu-efi-aarch64_2022.11-6+deb12u2_all.deb",
+]
 
 # System libraries always provided by Android Bionic — never bundle them from Termux.
 ANDROID_SYSTEM_LIBS = {
@@ -81,7 +87,6 @@ SKIP_PACKAGES = {
     "ca-certificates",
     "resolv-conf",
     "openssl-tool",
-    "pulseaudio",
     "alsa-plugins",
     "dbus",
 }
@@ -356,6 +361,14 @@ def main() -> int:
             cand = lib_dir / soname
             real = resolve_symlink_target(cand, lib_dir) if cand.exists() or cand.is_symlink() else None
             if real is None:
+                # Some Termux deps (e.g. libpulsecommon-*.so) live in subdirectories like lib/pulseaudio/
+                nested_matches = [p for p in lib_dir.rglob(soname) if p.is_file() or p.is_symlink()]
+                for m in nested_matches:
+                    resolved = resolve_symlink_target(m, lib_dir)
+                    if resolved is not None:
+                        real = resolved
+                        break
+            if real is None:
                 missing_sonames.append(soname)
                 continue
 
@@ -408,32 +421,60 @@ def main() -> int:
             else:
                 align_4k.append(elf_path.name)
 
-        # Locate EDK2 / AAVMF firmware images inside Termux edk2-aarch64
-        share_dir = usr_root / "share/qemu"
-        efi_code_candidates = [
-            share_dir / "edk2-aarch64-code.fd",
-            usr_root / "share/AAVMF/AAVMF_CODE.fd",
-            usr_root / "share/qemu-efi-aarch64/QEMU_EFI.fd",
-        ]
-        efi_vars_candidates = [
-            share_dir / "edk2-aarch64-vars.fd",
-            usr_root / "share/AAVMF/AAVMF_VARS.fd",
-            share_dir / "edk2-arm-vars.fd",
-        ]
+        # Locate EDK2 / AAVMF firmware images inside Termux qemu-common (or fallback to Debian/Ubuntu edk2)
+        def find_efi_files(root: Path) -> tuple[Path | None, Path | None]:
+            code_candidates = [
+                root / "share/qemu/edk2-aarch64-code.fd",
+                root / "share/AAVMF/AAVMF_CODE.fd",
+                root / "share/qemu-efi-aarch64/QEMU_EFI.fd",
+            ]
+            vars_candidates = [
+                root / "share/qemu/edk2-aarch64-vars.fd",
+                root / "share/AAVMF/AAVMF_VARS.fd",
+                root / "share/qemu/edk2-arm-vars.fd",
+            ]
+            code = next((p for p in code_candidates if p.exists()), None)
+            if code is None and (root / "share").exists():
+                found = list((root / "share").rglob("*aarch64*code*.fd")) + list(
+                    (root / "share").rglob("QEMU_EFI.fd")
+                ) + list((root / "share").rglob("AAVMF_CODE.fd"))
+                code = found[0] if found else None
+            vars_f = next((p for p in vars_candidates if p.exists()), None)
+            if vars_f is None and (root / "share").exists():
+                found_v = list((root / "share").rglob("*vars*.fd")) + list(
+                    (root / "share").rglob("QEMU_VARS.fd")
+                ) + list((root / "share").rglob("AAVMF_VARS.fd"))
+                vars_f = found_v[0] if found_v else None
+            return code, vars_f
 
-        efi_code = next((p for p in efi_code_candidates if p.exists()), None)
+        efi_code, efi_vars = find_efi_files(usr_root)
+        edk2_source = "termux-qemu-common"
         if efi_code is None:
-            found = list((usr_root / "share").rglob("*aarch64*code*.fd")) + list(
-                (usr_root / "share").rglob("QEMU_EFI.fd")
-            )
-            efi_code = found[0] if found else None
-        if efi_code is None:
-            raise RuntimeError("Could not locate EDK2 AArch64 code firmware (.fd) in Termux packages.")
+            print("[bundle] Note: Termux qemu-common omitted EDK2 .fd; fetching official qemu-efi-aarch64 fallback…")
+            efi_stage = stage / "efi_fallback"
+            efi_stage.mkdir(parents=True, exist_ok=True)
+            efi_deb = args.cache_dir / "qemu-efi-aarch64-fallback.deb"
+            if not efi_deb.exists():
+                last_efi_err: Exception | None = None
+                for url in DEBIAN_QEMU_EFI_FALLBACK_URLS:
+                    try:
+                        print(f"[bundle] Downloading EFI fallback: {url}")
+                        efi_deb.write_bytes(download_bytes(url, timeout=120))
+                        break
+                    except Exception as exc:
+                        print(f"[bundle] EFI fallback URL failed ({url}): {exc}", file=sys.stderr)
+                        last_efi_err = exc
+                if not efi_deb.exists():
+                    raise RuntimeError(f"Could not download fallback EDK2 firmware: {last_efi_err}")
+            run_cmd(["dpkg-deb", "-x", str(efi_deb), str(efi_stage)])
+            efi_code, efi_vars = find_efi_files(efi_stage / "usr")
+            if efi_code is None:
+                found_any = list(efi_stage.rglob("*.fd"))
+                efi_code = found_any[0] if found_any else None
+            edk2_source = "debian-ubuntu-qemu-efi-aarch64"
 
-        efi_vars = next((p for p in efi_vars_candidates if p.exists()), None)
-        if efi_vars is None:
-            found_v = list((usr_root / "share").rglob("*vars*.fd"))
-            efi_vars = found_v[0] if found_v else None
+        if efi_code is None:
+            raise RuntimeError("Could not locate EDK2 AArch64 code firmware (.fd) in Termux or fallback packages.")
 
         shutil.copy2(efi_code, fw_out / "QEMU_EFI.fd")
         if efi_vars is not None:
@@ -447,12 +488,19 @@ def main() -> int:
         has_venus_support = has_virgl_support and ("venus" in qemu_strings_raw)
         has_virtio_sound = "virtio-sound-pci" in qemu_strings_raw
 
+        edk2_version = (
+            index["edk2-aarch64"].get("Version", "unknown")
+            if "edk2-aarch64" in index
+            else f"{index.get('qemu-common', {}).get('Version', 'unknown')} ({edk2_source})"
+        )
+
         manifest = {
             "mirror": mirror,
             "package_variant": args.package_variant,
             "qemu_package": qemu_pkg_name,
             "qemu_version": index[qemu_pkg_name].get("Version", "unknown"),
-            "edk2_version": index["edk2-aarch64"].get("Version", "unknown"),
+            "edk2_version": edk2_version,
+            "edk2_source": edk2_source,
             "bundled_so_count": len(copied_targets),
             "has_virgl_support": has_virgl_support,
             "has_venus_support": has_venus_support,
