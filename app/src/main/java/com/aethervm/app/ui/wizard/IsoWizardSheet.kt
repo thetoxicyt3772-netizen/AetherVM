@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.aethervm.app.core.model.AspectRatioPreset
+import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.CutoutMode
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.EngineCapabilities
@@ -67,6 +68,7 @@ fun IsoWizardSheet(
     var cutoutMode by remember { mutableStateOf(CutoutMode.FILL_CUTOUT) }
     var aspectRatio by remember { mutableStateOf(AspectRatioPreset.NATIVE) }
     var fpsCap by remember { mutableStateOf(FpsCap.AUTO) }
+    var bootOrder by remember { mutableStateOf(BootOrder.ISO_FIRST) }
     var diskFormat by remember { mutableStateOf(DiskFormat.QCOW2) }
     var diskSizeGb by remember { mutableFloatStateOf(preset.defaultDiskGb.toFloat()) }
     val maxGuestRam = (capabilities.totalRamMb - 1024L).coerceAtLeast(1024L).toFloat()
@@ -266,7 +268,32 @@ fun IsoWizardSheet(
                 }
             }
 
-            SectionLabel("5. Virtual Storage")
+            SectionLabel("5. Boot Order & Virtual Storage")
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BootOrder.entries.forEach { order ->
+                    FilterChip(
+                        selected = bootOrder == order,
+                        onClick = { bootOrder = order },
+                        label = { Text(order.label) }
+                    )
+                }
+            }
+            if (bootOrder == BootOrder.UEFI_SHELL) {
+                Text(
+                    text = "Adds -boot menu=on without forced bootindex. Press Esc early in EDK2 to open Boot Manager or UEFI Shell.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AetherColors.AccentAmber
+                )
+            } else if (bootOrder == BootOrder.ISO_FIRST && diskFormat != DiskFormat.DISKLESS) {
+                Text(
+                    text = "Tip: Switch Boot Order to Disk first after OS installation finishes so reboots don't re-enter the installer ISO.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AetherColors.TextMuted
+                )
+            }
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -330,6 +357,7 @@ fun IsoWizardSheet(
                         cutoutMode = cutoutMode,
                         aspectRatio = aspectRatio,
                         fpsCap = fpsCap,
+                        bootOrder = bootOrder,
                         enableTpm = enableTpm,
                         enableSecureBoot = enableSecureBoot
                     )

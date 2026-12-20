@@ -113,6 +113,12 @@ enum class DiskFormat(val extension: String, val label: String) {
     DISKLESS("none", "Live-CD (Diskless)")
 }
 
+enum class BootOrder(val label: String) {
+    ISO_FIRST("ISO first"),
+    DISK_FIRST("Disk first"),
+    UEFI_SHELL("Boot Menu / Shell")
+}
+
 enum class PointerMode(val label: String) {
     DIRECT_TOUCH("Touch"),
     TRACKPAD("Trackpad")
@@ -170,6 +176,7 @@ data class VmProfile(
     val enableGuestAudio: Boolean = true,
     val pointerMode: PointerMode = PointerMode.DIRECT_TOUCH,
     val audioBufferProfile: AudioBufferProfile = AudioBufferProfile.LOW_LATENCY,
+    val bootOrder: BootOrder = BootOrder.ISO_FIRST,
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
@@ -261,6 +268,8 @@ data class VmTelemetry(
     val uptimeSec: Long = 0L,
     val hostRenderFps: Float = 0f,
     val guestCommitFps: Float = 0f,
+    val frameTimeMs: Float = 0f,
+    val frameJitterMs: Float = 0f,
     val guestWidth: Int = 0,
     val guestHeight: Int = 0,
     val displayBackend: DisplayBackendMode = DisplayBackendMode.DISCONNECTED,

@@ -1,5 +1,6 @@
 package com.aethervm.app.core.engine
 
+import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.ExecutionTier
 import com.aethervm.app.core.model.GpuBackend
@@ -200,16 +201,40 @@ object QemuArgBuilder {
             // Virtual SCSI controller so raw ARM64 ISOs boot reliably in EDK2 UEFI
             val hasIso = !config.isoFdPath.isNullOrBlank()
             val hasDrivers = !config.driversIsoFdPath.isNullOrBlank()
+            val hasDisk = p.diskFormat != DiskFormat.DISKLESS && !p.diskPath.isNullOrBlank()
             if (hasIso || hasDrivers) {
                 add("-device")
                 add("virtio-scsi-pci,id=scsi0")
+            }
+
+            // Boot order mapping: assign explicit UEFI bootindex or enter EDK2 menu/shell.
+            val cd0BootIndex: Int?
+            val hd0BootIndex: Int?
+            when (p.bootOrder) {
+                BootOrder.ISO_FIRST -> {
+                    cd0BootIndex = if (hasIso) 1 else null
+                    hd0BootIndex = if (hasDisk) (if (hasIso) 2 else 1) else null
+                }
+                BootOrder.DISK_FIRST -> {
+                    hd0BootIndex = if (hasDisk) 1 else null
+                    cd0BootIndex = if (hasIso) (if (hasDisk) 2 else 1) else null
+                }
+                BootOrder.UEFI_SHELL -> {
+                    cd0BootIndex = null
+                    hd0BootIndex = null
+                    add("-boot")
+                    add("menu=on")
+                }
             }
 
             if (hasIso) {
                 add("-drive")
                 add("if=none,id=cd0,media=cdrom,readonly=on,file=${config.isoFdPath}")
                 add("-device")
-                add("scsi-cd,bus=scsi0.0,drive=cd0,bootindex=1")
+                add(buildString {
+                    append("scsi-cd,bus=scsi0.0,drive=cd0")
+                    if (cd0BootIndex != null) append(",bootindex=$cd0BootIndex")
+                })
             }
 
             if (hasDrivers) {
@@ -220,7 +245,7 @@ object QemuArgBuilder {
             }
 
             // Writable virtual disk (QCOW2 sparse or Raw sparse)
-            if (p.diskFormat != DiskFormat.DISKLESS && !p.diskPath.isNullOrBlank()) {
+            if (hasDisk) {
                 val qemuFormat = when (p.diskFormat) {
                     DiskFormat.QCOW2 -> "qcow2"
                     DiskFormat.RAW -> "raw"
@@ -229,7 +254,10 @@ object QemuArgBuilder {
                 add("-drive")
                 add("if=none,id=hd0,file=${p.diskPath},format=$qemuFormat,cache=writeback,aio=threads")
                 add("-device")
-                add("virtio-blk-pci,drive=hd0,bootindex=2")
+                add(buildString {
+                    append("virtio-blk-pci,drive=hd0")
+                    if (hd0BootIndex != null) append(",bootindex=$hd0BootIndex")
+                })
             }
 
             // USB controller & input devices (compatible with RFB pointer/keyboard forwarding)

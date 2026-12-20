@@ -26,6 +26,7 @@ import com.aethervm.app.core.engine.QemuArgBuilder
 import com.aethervm.app.core.engine.QemuLaunchConfig
 import com.aethervm.app.core.model.AspectRatioPreset
 import com.aethervm.app.core.model.BootLogLevel
+import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.CutoutMode
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.OsPreset
@@ -160,6 +161,16 @@ class MainActivity : ComponentActivity() {
                                     return@DashboardScreen
                                 }
                                 requestNotificationAndBoot(profile)
+                            },
+                            onCycleBootOrder = { target ->
+                                val all = BootOrder.entries
+                                val nextOrder = all[(all.indexOf(target.bootOrder) + 1) % all.size]
+                                val updated = profiles.map {
+                                    if (it.id == target.id) it.copy(bootOrder = nextOrder) else it
+                                }
+                                profiles = updated
+                                repository.saveAll(updated)
+                                statusMessage = "${target.name} boot order set to ${nextOrder.label}."
                             },
                             onInspectCommand = { profile ->
                                 val config = QemuLaunchConfig(

@@ -1,5 +1,6 @@
 package com.aethervm.app.core.engine
 
+import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.ExecutionTier
 import com.aethervm.app.core.model.GpuBackend
@@ -17,7 +18,8 @@ class QemuArgBuilderTest {
         diskFormat: DiskFormat = DiskFormat.QCOW2,
         diskPath: String? = "/data/user/0/com.aethervm.app/files/vm_disks/test.qcow2",
         ramMb: Int = 2048,
-        cpuCores: Int = 2
+        cpuCores: Int = 2,
+        bootOrder: BootOrder = BootOrder.ISO_FIRST
     ) = VmProfile(
         id = "test-vm-1",
         name = "Ubuntu ARM64",
@@ -26,7 +28,8 @@ class QemuArgBuilderTest {
         diskFormat = diskFormat,
         diskPath = diskPath,
         ramMb = ramMb,
-        cpuCores = cpuCores
+        cpuCores = cpuCores,
+        bootOrder = bootOrder
     )
 
     private fun baseConfig(
@@ -200,5 +203,64 @@ class QemuArgBuilderTest {
         val realTpmArgs = QemuArgBuilder.build(realTpmCfg).getOrThrow()
         assertTrue(realTpmArgs.contains("tpm-tis-device,tpmdev=tpm0"))
         assertTrue(realTpmArgs.contains("socket,id=chrtpm,path=/cache/qmp/win11-swtpm.sock"))
+    }
+
+    @Test
+    fun bootOrderControlsBootIndexAndUefiMenu() {
+        val diskFirst = baseProfile().copy(bootOrder = BootOrder.DISK_FIRST)
+        val diskArgs = QemuArgBuilder.build(baseConfig(profile = diskFirst)).getOrThrow()
+        assertTrue(diskArgs.contains("virtio-blk-pci,drive=hd0,bootindex=1"))
+        assertTrue(diskArgs.contains("scsi-cd,bus=scsi0.0,drive=cd0,bootindex=2"))
+
+        val uefiShell = baseProfile().copy(bootOrder = BootOrder.UEFI_SHELL)
+        val uefiArgs = QemuArgBuilder.build(
+            baseConfig(profile = uefiShell, driversIsoFdPath = "/proc/self/fd/101")
+        ).getOrThrow()
+        assertTrue(uefiArgs.contains("-boot"))
+        assertTrue(uefiArgs.contains("menu=on"))
+        assertTrue(uefiArgs.contains("scsi-cd,bus=scsi0.0,drive=cd1"))
+        assertFalse(uefiArgs.any { it.contains("bootindex=") })
+    }
+
+    @Test
+    fun bootOrderPromotesSingleTargetAndHandlesEmptyTargets() {
+        // ISO_FIRST without ISO promotes hd0 to bootindex=1
+        val isoFirstNoIso = QemuArgBuilder.build(
+            baseConfig(profile = baseProfile(bootOrder = BootOrder.ISO_FIRST), isoFdPath = null)
+        ).getOrThrow()
+        assertTrue(isoFirstNoIso.contains("virtio-blk-pci,drive=hd0,bootindex=1"))
+        assertFalse(isoFirstNoIso.any { it.contains("id=cd0") })
+
+        // DISK_FIRST on diskless profile promotes cd0 to bootindex=1
+        val diskFirstDiskless = QemuArgBuilder.build(
+            baseConfig(
+                profile = baseProfile(
+                    diskFormat = DiskFormat.DISKLESS,
+                    diskPath = null,
+                    bootOrder = BootOrder.DISK_FIRST
+                )
+            )
+        ).getOrThrow()
+        assertTrue(diskFirstDiskless.contains("scsi-cd,bus=scsi0.0,drive=cd0,bootindex=1"))
+        assertFalse(diskFirstDiskless.any { it.contains("id=hd0") })
+
+        // Empty boot targets across all 3 BootOrder values emit valid args with no bootindex
+        BootOrder.entries.forEach { order ->
+            val args = QemuArgBuilder.build(
+                baseConfig(
+                    profile = baseProfile(
+                        diskFormat = DiskFormat.DISKLESS,
+                        diskPath = null,
+                        bootOrder = order
+                    ),
+                    isoFdPath = null
+                )
+            ).getOrThrow()
+            assertFalse(args.any { it.contains("bootindex=") })
+            assertFalse(args.any { it.contains("id=cd0") || it.contains("id=hd0") })
+            if (order == BootOrder.UEFI_SHELL) {
+                assertTrue(args.contains("-boot") && args.contains("menu=on"))
+            }
+        }
     }
 }

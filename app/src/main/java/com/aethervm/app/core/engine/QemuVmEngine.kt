@@ -44,8 +44,7 @@ class QemuVmEngine(
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Volatile
-    private var childPid: Int = -1
+    private val childPid = AtomicInteger(-1)
 
     private val outputPipeFd = AtomicInteger(-1)
 
@@ -61,6 +60,7 @@ class QemuVmEngine(
     private var readerJob: Job? = null
     private var monitorJob: Job? = null
     private var uptimeJob: Job? = null
+    private val processTelemetry = ProcessTelemetryReader()
 
     @Volatile
     private var attachedSurface: Surface? = null
@@ -71,9 +71,9 @@ class QemuVmEngine(
         driversIsoFileDescriptor: Int?,
         incomingSnapshotPath: String?
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (childPid > 0) {
+        if (childPid.get() > 0) {
             return@withContext Result.failure(
-                IllegalStateException("A VM is already running (pid=$childPid). Stop it first.")
+                IllegalStateException("A VM is already running (pid=${childPid.get()}). Stop it first.")
             )
         }
 
@@ -215,7 +215,7 @@ class QemuVmEngine(
             return@withContext Result.failure(IllegalStateException(msg))
         }
 
-        childPid = pid
+        childPid.set(pid)
         outputPipeFd.set(readFd)
         activeProfile = profile
         startTimeMs = System.currentTimeMillis()
@@ -234,14 +234,14 @@ class QemuVmEngine(
 
         startLogReader(readFd)
         startProcessMonitor(pid)
-        startUptimeTicker()
+        startUptimeTicker(pid, hostCores)
 
         val qmpReady = qmpClient?.waitForReady(timeoutMs = 8000L)
-        if (qmpReady?.isSuccess == true && childPid == pid) {
+        if (qmpReady?.isSuccess == true && childPid.get() == pid) {
             _telemetry.update { it.copy(state = VmRunState.RUNNING, lastError = null) }
             logBuffer.append(BootLogLevel.INFO, "engine", "QEMU pid=$pid running with QMP ready.")
             Result.success(Unit)
-        } else if (childPid != pid) {
+        } else if (childPid.get() != pid) {
             val msg = "QEMU exited during boot. Inspect Serial / Boot Logs for details."
             failWithError(msg)
             Result.failure(IllegalStateException(msg))
@@ -262,7 +262,15 @@ class QemuVmEngine(
             IllegalStateException("No active VM to pause.")
         )
         client.pause().map {
-            _telemetry.update { it.copy(state = VmRunState.PAUSED) }
+            _telemetry.update {
+                it.copy(
+                    state = VmRunState.PAUSED,
+                    hostRenderFps = 0f,
+                    guestCommitFps = 0f,
+                    frameTimeMs = 0f,
+                    frameJitterMs = 0f
+                )
+            }
             logBuffer.append(BootLogLevel.INFO, "engine", "VM paused via QMP.")
         }.onFailure { err ->
             logBuffer.append(BootLogLevel.ERROR, "qmp", "Pause failed: ${err.message}")
@@ -312,7 +320,7 @@ class QemuVmEngine(
     }
 
     override suspend fun stop(force: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
-        val pid = childPid
+        val pid = childPid.get()
         if (pid <= 0) {
             cleanupResources()
             _telemetry.update { it.copy(state = VmRunState.STOPPED, uptimeSec = 0L) }
@@ -351,6 +359,12 @@ class QemuVmEngine(
             it.copy(
                 state = VmRunState.STOPPED,
                 uptimeSec = 0L,
+                hostRenderFps = 0f,
+                guestCommitFps = 0f,
+                frameTimeMs = 0f,
+                frameJitterMs = 0f,
+                hostCpuPercent = 0f,
+                guestRamUsedMb = 0L,
                 wakeLockHeld = false,
                 wifiLockHeld = false
             )
@@ -406,7 +420,7 @@ class QemuVmEngine(
     private fun startProcessMonitor(pid: Int) {
         monitorJob?.cancel()
         monitorJob = engineScope.launch {
-            while (isActive && childPid == pid) {
+            while (isActive && childPid.get() == pid) {
                 val exit = NativeBridge.safeWaitPid(pid, noHang = true)
                 if (exit != -1) {
                     logBuffer.append(
@@ -419,6 +433,12 @@ class QemuVmEngine(
                         it.copy(
                             state = if (exit == 0) VmRunState.STOPPED else VmRunState.ERROR,
                             uptimeSec = 0L,
+                            hostRenderFps = 0f,
+                            guestCommitFps = 0f,
+                            frameTimeMs = 0f,
+                            frameJitterMs = 0f,
+                            hostCpuPercent = 0f,
+                            guestRamUsedMb = 0L,
                             lastError = if (exit == 0) null else "QEMU exited with code $exit"
                         )
                     }
@@ -429,17 +449,20 @@ class QemuVmEngine(
         }
     }
 
-    private fun startUptimeTicker() {
+    private fun startUptimeTicker(pid: Int, hostCores: Int) {
         uptimeJob?.cancel()
+        processTelemetry.reset()
         uptimeJob = engineScope.launch {
-            while (isActive && childPid > 0) {
+            while (isActive && childPid.get() == pid) {
                 val elapsed = ((System.currentTimeMillis() - startTimeMs) / 1000L).coerceAtLeast(0L)
                 val stats = NativeBridge.safeDisplayGetStats()
-                val hostFps = stats.getOrElse(0) { 0f }
+                val rawHostFps = stats.getOrElse(0) { 0f }
                 val guestFps = stats.getOrElse(1) { 0f }
                 val gw = stats.getOrElse(2) { 0f }.toInt()
                 val gh = stats.getOrElse(3) { 0f }.toInt()
                 val modeInt = stats.getOrElse(4) { 0f }.toInt()
+                val rawFrameMs = stats.getOrElse(5) { 0f }
+                val rawJitterMs = stats.getOrElse(6) { 0f }
                 val displayMode = when (modeInt) {
                     1 -> DisplayBackendMode.GLES3_VIRGL
                     2 -> DisplayBackendMode.SOFTWARE_BLIT
@@ -447,18 +470,34 @@ class QemuVmEngine(
                 }
                 val fallbackMsg = NativeBridge.safeDisplayGetFallbackReason().ifBlank { null }
 
+                if (childPid.get() != pid) break
+                val procSample = processTelemetry.sample(pid, hostCores)
+
                 _telemetry.update {
-                    it.copy(
-                        uptimeSec = elapsed,
-                        hostRenderFps = hostFps,
-                        guestCommitFps = guestFps,
-                        guestWidth = gw,
-                        guestHeight = gh,
-                        displayBackend = displayMode,
-                        renderFallbackReason = fallbackMsg ?: it.renderFallbackReason,
-                        serialLogCount = logBuffer.serialLineCount(),
-                        lastSerialLine = logBuffer.latestSerialLine()?.take(120)
-                    )
+                    if (childPid.get() != pid ||
+                        it.state == VmRunState.STOPPED ||
+                        it.state == VmRunState.ERROR
+                    ) {
+                        it
+                    } else {
+                        val isRenderingActive =
+                            displayMode != DisplayBackendMode.DISCONNECTED && it.state != VmRunState.PAUSED
+                        it.copy(
+                            uptimeSec = elapsed,
+                            hostRenderFps = if (isRenderingActive) rawHostFps else 0f,
+                            guestCommitFps = if (it.state == VmRunState.PAUSED) 0f else guestFps,
+                            frameTimeMs = if (isRenderingActive) rawFrameMs else 0f,
+                            frameJitterMs = if (isRenderingActive) rawJitterMs else 0f,
+                            hostCpuPercent = procSample.cpuPercent,
+                            guestRamUsedMb = procSample.rssMb,
+                            guestWidth = gw,
+                            guestHeight = gh,
+                            displayBackend = displayMode,
+                            renderFallbackReason = fallbackMsg ?: it.renderFallbackReason,
+                            serialLogCount = logBuffer.serialLineCount(),
+                            lastSerialLine = logBuffer.latestSerialLine()?.take(120)
+                        )
+                    }
                 }
                 delay(500L)
             }
@@ -478,11 +517,11 @@ class QemuVmEngine(
     }
 
     private fun cleanupResources() {
-        val pidToClear = childPid
-        childPid = -1
+        val pidToClear = childPid.getAndSet(-1)
         qmpClient = null
         uptimeJob?.cancel()
         monitorJob?.cancel()
+        processTelemetry.reset()
         NativeBridge.safeDisplayStop()
         NativeBridge.safeAudioStop()
         activeProfile?.let { profile ->

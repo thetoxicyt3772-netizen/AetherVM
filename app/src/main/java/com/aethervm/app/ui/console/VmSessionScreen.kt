@@ -404,9 +404,11 @@ fun VmSessionScreen(
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "HOST %.1f FPS • GUEST %.1f FPS • %dx%d • %s",
+                                    "HOST %.1f • GUEST %.1f FPS • %.1fms (±%.1fms) • %dx%d • %s",
                                     telemetry.hostRenderFps,
                                     telemetry.guestCommitFps,
+                                    telemetry.frameTimeMs,
+                                    telemetry.frameJitterMs,
                                     telemetry.guestWidth,
                                     telemetry.guestHeight,
                                     VmNotificationHelper.formatUptime(telemetry.uptimeSec)
@@ -443,8 +445,15 @@ fun VmSessionScreen(
                 if (hudExpanded) {
                     Spacer(Modifier.size(4.dp))
                     Text(
-                        text = "${telemetry.displayBackend.label}  •  Audio: ${telemetry.audioBackendLabel}" +
-                            (telemetry.renderFallbackReason?.let { "  •  $it" } ?: ""),
+                        text = String.format(
+                            Locale.US,
+                            "CPU %.1f%%  •  RAM %d MB  •  %s  •  Audio: %s%s",
+                            telemetry.hostCpuPercent,
+                            telemetry.guestRamUsedMb,
+                            telemetry.displayBackend.label,
+                            telemetry.audioBackendLabel,
+                            telemetry.renderFallbackReason?.let { "  •  $it" } ?: ""
+                        ),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 9.sp,
                         color = if (telemetry.renderFallbackReason != null) AetherColors.AccentAmber else AetherColors.TextMuted,

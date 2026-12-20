@@ -170,12 +170,30 @@ struct DisplayState {
     std::atomic<int> targetAspectW{0};
     std::atomic<int> targetAspectH{0};
 
-    // Real measured FPS counters (zero hardcoded values)
-    std::atomic<uint64_t> guestCommitsInWindow{0};
-    std::atomic<uint64_t> hostFramesInWindow{0};
-    std::atomic<int64_t> windowStartNs{0};
-    std::atomic<float> measuredGuestFps{0.0f};
-    std::atomic<float> measuredHostFps{0.0f};
+    // Real measured FPS & frame-pacing counters (zero hardcoded values)
+    std::mutex statsMutex;
+    float measuredGuestFps = 0.0f;
+    float measuredHostFps = 0.0f;
+    float measuredFrameMs = 0.0f;
+    float measuredJitterMs = 0.0f;
+
+    // Guest window state: touched ONLY on rfbThread (or in nativeDisplayStop after join)
+    uint64_t guestCommitsInWindow = 0;
+    int64_t guestWindowStartNs = 0;
+
+    // Host window & pacing state: touched ONLY on render thread under surfaceMutex
+    uint64_t hostFramesInWindow = 0;
+    int64_t hostWindowStartNs = 0;
+    int64_t lastHostFrameNs = 0;
+    float prevHostDeltaMs = 0.0f;
+    double frameDeltaSumMs = 0.0;
+    double frameJitterSumMs = 0.0;
+    uint32_t frameDeltaSamples = 0;
+    uint32_t frameJitterSamples = 0;
+
+    static float sanitizeFinite(float v) {
+        return std::isfinite(v) ? v : 0.0f;
+    }
 
     void markDirty(int x, int y, int w, int h) {
         if (w <= 0 || h <= 0) return;
@@ -191,23 +209,96 @@ struct DisplayState {
         }
     }
 
-    void updateFpsWindowIfNeeded() {
+    // Called ONLY on rfbThread.
+    void recordGuestCommit() {
+        ++guestCommitsInWindow;
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        int64_t start = windowStartNs.load(std::memory_order_relaxed);
-        if (start == 0) {
-            windowStartNs.store(now, std::memory_order_relaxed);
+        if (guestWindowStartNs == 0) {
+            guestWindowStartNs = now;
             return;
         }
-        const int64_t elapsedNs = now - start;
+        const int64_t elapsedNs = now - guestWindowStartNs;
         if (elapsedNs >= 500000000LL) { // 500 ms rolling window
             const float sec = static_cast<float>(elapsedNs) / 1e9f;
-            const uint64_t gf = guestCommitsInWindow.exchange(0, std::memory_order_relaxed);
-            const uint64_t hf = hostFramesInWindow.exchange(0, std::memory_order_relaxed);
-            measuredGuestFps.store(static_cast<float>(gf) / sec, std::memory_order_relaxed);
-            measuredHostFps.store(static_cast<float>(hf) / sec, std::memory_order_relaxed);
-            windowStartNs.store(now, std::memory_order_relaxed);
+            const float fps = (sec > 0.0f) ? (static_cast<float>(guestCommitsInWindow) / sec) : 0.0f;
+            guestCommitsInWindow = 0;
+            guestWindowStartNs = now;
+            std::lock_guard<std::mutex> lock(statsMutex);
+            measuredGuestFps = sanitizeFinite(fps);
         }
+    }
+
+    // Called ONLY on render thread under surfaceMutex.
+    void recordHostFramePresented() {
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (lastHostFrameNs > 0) {
+            const float deltaMs = static_cast<float>(now - lastHostFrameNs) / 1e6f;
+            if (deltaMs > 0.0f && deltaMs < 1000.0f) {
+                frameDeltaSumMs += deltaMs;
+                ++frameDeltaSamples;
+                if (prevHostDeltaMs > 0.0f) {
+                    frameJitterSumMs += std::fabs(deltaMs - prevHostDeltaMs);
+                    ++frameJitterSamples;
+                }
+                prevHostDeltaMs = deltaMs;
+            }
+        }
+        lastHostFrameNs = now;
+        ++hostFramesInWindow;
+
+        if (hostWindowStartNs == 0) {
+            hostWindowStartNs = now;
+            return;
+        }
+        const int64_t elapsedNs = now - hostWindowStartNs;
+        if (elapsedNs >= 500000000LL) { // 500 ms rolling window
+            const float sec = static_cast<float>(elapsedNs) / 1e9f;
+            const float fps = (sec > 0.0f) ? (static_cast<float>(hostFramesInWindow) / sec) : 0.0f;
+            const float avgMs = (frameDeltaSamples > 0)
+                ? static_cast<float>(frameDeltaSumMs / frameDeltaSamples)
+                : 0.0f;
+            const float jitMs = (frameJitterSamples > 0)
+                ? static_cast<float>(frameJitterSumMs / frameJitterSamples)
+                : 0.0f;
+
+            hostFramesInWindow = 0;
+            hostWindowStartNs = now;
+            frameDeltaSumMs = 0.0;
+            frameDeltaSamples = 0;
+            frameJitterSumMs = 0.0;
+            frameJitterSamples = 0;
+
+            std::lock_guard<std::mutex> lock(statsMutex);
+            measuredHostFps = sanitizeFinite(fps);
+            measuredFrameMs = sanitizeFinite(avgMs);
+            measuredJitterMs = sanitizeFinite(jitMs);
+        }
+    }
+
+    // Must be called under surfaceMutex.
+    void resetHostCounters() {
+        hostFramesInWindow = 0;
+        hostWindowStartNs = 0;
+        lastHostFrameNs = 0;
+        prevHostDeltaMs = 0.0f;
+        frameDeltaSumMs = 0.0;
+        frameJitterSumMs = 0.0;
+        frameDeltaSamples = 0;
+        frameJitterSamples = 0;
+        std::lock_guard<std::mutex> lock(statsMutex);
+        measuredHostFps = 0.0f;
+        measuredFrameMs = 0.0f;
+        measuredJitterMs = 0.0f;
+    }
+
+    // Must be called only after rfbThread has been joined (or before it starts).
+    void resetGuestCounters() {
+        guestCommitsInWindow = 0;
+        guestWindowStartNs = 0;
+        std::lock_guard<std::mutex> lock(statsMutex);
+        measuredGuestFps = 0.0f;
     }
 
     void teardownEgl() {
@@ -222,6 +313,7 @@ struct DisplayState {
         }
         texW = 0;
         texH = 0;
+        resetHostCounters();
     }
 
     bool initEglForWindow(ANativeWindow* win) {
@@ -477,8 +569,7 @@ struct DisplayState {
                     }
 
                     if (!updateOk) break;
-                    guestCommitsInWindow.fetch_add(1, std::memory_order_relaxed);
-                    updateFpsWindowIfNeeded();
+                    recordGuestCommit();
 
                     if (!sendFbUpdateRequest(fd, !resizedThisUpdate, w, h)) break;
                 } else if (msgType == 1) { // SetColourMapEntries (skip)
@@ -554,8 +645,7 @@ struct DisplayState {
         const auto mode = static_cast<RenderMode>(renderMode.load());
         if (mode == RenderMode::SoftwareBlit) {
             renderSoftwareFallback(window);
-            hostFramesInWindow.fetch_add(1, std::memory_order_relaxed);
-            updateFpsWindowIfNeeded();
+            recordHostFramePresented();
             return;
         }
         if (mode != RenderMode::Gles3 || eglDisplay == EGL_NO_DISPLAY) return;
@@ -636,8 +726,7 @@ struct DisplayState {
         }
 
         eglSwapBuffers(eglDisplay, eglSurface);
-        hostFramesInWindow.fetch_add(1, std::memory_order_relaxed);
-        updateFpsWindowIfNeeded();
+        recordHostFramePresented();
     }
 };
 
@@ -662,6 +751,7 @@ Java_com_aethervm_app_core_engine_NativeBridge_nativeDisplayStart(
     }
     if (path.empty()) return;
 
+    gDisplay.resetGuestCounters();
     gDisplay.running.store(true);
     gDisplay.rfbThread = std::thread([path]() { gDisplay.rfbLoop(path); });
 }
@@ -679,6 +769,7 @@ Java_com_aethervm_app_core_engine_NativeBridge_nativeDisplayStop(JNIEnv*, jclass
     }
     std::lock_guard<std::mutex> lock(gDisplay.surfaceMutex);
     gDisplay.teardownEgl();
+    gDisplay.resetGuestCounters();
     gDisplay.renderMode.store(static_cast<int>(RenderMode::Disconnected));
 }
 
@@ -692,16 +783,20 @@ Java_com_aethervm_app_core_engine_NativeBridge_nativeDisplayAttachSurface(
         ANativeWindow_release(gDisplay.window);
         gDisplay.window = nullptr;
     }
-    if (jSurface != nullptr) {
-        gDisplay.window = ANativeWindow_fromSurface(env, jSurface);
-        gDisplay.surfaceW = width;
-        gDisplay.surfaceH = height;
-        gDisplay.surfaceChanged = true;
-    } else {
-        gDisplay.surfaceW = 0;
-        gDisplay.surfaceH = 0;
-        gDisplay.renderMode.store(static_cast<int>(RenderMode::Disconnected));
+    if (jSurface != nullptr && width > 0 && height > 0) {
+        ANativeWindow* win = ANativeWindow_fromSurface(env, jSurface);
+        if (win != nullptr) {
+            gDisplay.window = win;
+            gDisplay.surfaceW = width;
+            gDisplay.surfaceH = height;
+            gDisplay.surfaceChanged = true;
+            return;
+        }
     }
+    gDisplay.surfaceW = 0;
+    gDisplay.surfaceH = 0;
+    gDisplay.surfaceChanged = false;
+    gDisplay.renderMode.store(static_cast<int>(RenderMode::Disconnected));
 }
 
 JNIEXPORT void JNICALL
@@ -728,15 +823,27 @@ Java_com_aethervm_app_core_engine_NativeBridge_nativeDisplayGetStats(JNIEnv* env
         gw = gDisplay.fbWidth;
         gh = gDisplay.fbHeight;
     }
-    jfloat out[5] = {
-        gDisplay.measuredHostFps.load(std::memory_order_relaxed),
-        gDisplay.measuredGuestFps.load(std::memory_order_relaxed),
+    float hostFps = 0.0f, guestFps = 0.0f, frameMs = 0.0f, jitterMs = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(gDisplay.statsMutex);
+        hostFps = DisplayState::sanitizeFinite(gDisplay.measuredHostFps);
+        guestFps = DisplayState::sanitizeFinite(gDisplay.measuredGuestFps);
+        frameMs = DisplayState::sanitizeFinite(gDisplay.measuredFrameMs);
+        jitterMs = DisplayState::sanitizeFinite(gDisplay.measuredJitterMs);
+    }
+    jfloat out[7] = {
+        hostFps,
+        guestFps,
         static_cast<jfloat>(gw),
         static_cast<jfloat>(gh),
-        static_cast<jfloat>(gDisplay.renderMode.load(std::memory_order_relaxed))
+        static_cast<jfloat>(gDisplay.renderMode.load(std::memory_order_relaxed)),
+        frameMs,
+        jitterMs
     };
-    jfloatArray arr = env->NewFloatArray(5);
-    if (arr != nullptr) env->SetFloatArrayRegion(arr, 0, 5, out);
+    jfloatArray arr = env->NewFloatArray(7);
+    if (arr != nullptr) {
+        env->SetFloatArrayRegion(arr, 0, 7, out);
+    }
     return arr;
 }
 

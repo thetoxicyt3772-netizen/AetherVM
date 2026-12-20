@@ -3,6 +3,7 @@ package com.aethervm.app.core.storage
 import android.content.Context
 import com.aethervm.app.core.model.AspectRatioPreset
 import com.aethervm.app.core.model.AudioBufferProfile
+import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.CutoutMode
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.ExecutionTier
@@ -80,6 +81,7 @@ class VmRepository(private val context: Context) {
         put("enableGuestAudio", p.enableGuestAudio)
         put("pointerMode", p.pointerMode.name)
         put("audioBufferProfile", p.audioBufferProfile.name)
+        put("bootOrder", p.bootOrder.name)
         put("createdAtMs", p.createdAtMs)
     }
 
@@ -113,6 +115,9 @@ class VmRepository(private val context: Context) {
             audioBufferProfile = obj.optStringOrNull("audioBufferProfile")?.let {
                 runCatching { enumValueOf<AudioBufferProfile>(it) }.getOrNull()
             } ?: AudioBufferProfile.LOW_LATENCY,
+            bootOrder = obj.optStringOrNull("bootOrder")?.let {
+                runCatching { enumValueOf<BootOrder>(it) }.getOrNull()
+            } ?: BootOrder.ISO_FIRST,
             createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis())
         )
     }.getOrNull()

@@ -64,7 +64,7 @@ object NativeBridge {
     )
 
     @JvmStatic
-    external fun nativeDisplayGetStats(): FloatArray
+    external fun nativeDisplayGetStats(): FloatArray?
 
     @JvmStatic
     external fun nativeDisplayGetFallbackReason(): String
@@ -144,9 +144,9 @@ object NativeBridge {
     }
 
     fun safeDisplayGetStats(): FloatArray = if (isLoaded) {
-        nativeDisplayGetStats()
+        nativeDisplayGetStats()?.takeIf { it.size >= 7 } ?: floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f)
     } else {
-        floatArrayOf(0f, 0f, 0f, 0f, 0f)
+        floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f)
     }
 
     fun safeDisplayGetFallbackReason(): String = if (isLoaded) {

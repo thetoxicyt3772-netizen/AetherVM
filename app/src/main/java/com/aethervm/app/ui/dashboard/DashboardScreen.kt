@@ -39,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.CutoutMode
 import com.aethervm.app.core.model.EngineCapabilities
 import com.aethervm.app.core.model.QemuRuntimeStatus
@@ -66,6 +67,7 @@ fun DashboardScreen(
     onOpenLogs: () -> Unit,
     onOpenSession: () -> Unit,
     onBootRequested: (VmProfile) -> Unit,
+    onCycleBootOrder: (VmProfile) -> Unit,
     onInspectCommand: (VmProfile) -> Unit,
     onCloneProfile: (VmProfile) -> Unit,
     onDeleteProfile: (VmProfile) -> Unit
@@ -189,6 +191,7 @@ fun DashboardScreen(
                     VmProfileCard(
                         profile = profile,
                         onBoot = { onBootRequested(profile) },
+                        onCycleBootOrder = { onCycleBootOrder(profile) },
                         onInspectCommand = { onInspectCommand(profile) },
                         onClone = { onCloneProfile(profile) },
                         onDelete = { onDeleteProfile(profile) }
@@ -423,6 +426,7 @@ private fun EmptyLibraryCard(onOpenWizard: () -> Unit) {
 private fun VmProfileCard(
     profile: VmProfile,
     onBoot: () -> Unit,
+    onCycleBootOrder: () -> Unit,
     onInspectCommand: () -> Unit,
     onClone: () -> Unit,
     onDelete: () -> Unit
@@ -472,6 +476,15 @@ private fun VmProfileCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (profile.bootOrder == BootOrder.ISO_FIRST && profile.diskPath != null) {
+                Text(
+                    text = "Tip: Tap Boot Order below to switch to Disk first after install.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AetherColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
         Spacer(Modifier.height(10.dp))
@@ -481,18 +494,30 @@ private fun VmProfileCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Button(
-                onClick = onBoot,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AetherColors.AccentEmerald.copy(alpha = 0.18f),
-                    contentColor = AetherColors.AccentEmerald
-                ),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-            ) {
-                Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.size(4.dp))
-                Text("Boot VM")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = onBoot,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AetherColors.AccentEmerald.copy(alpha = 0.18f),
+                        contentColor = AetherColors.AccentEmerald
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.size(4.dp))
+                    Text("Boot VM")
+                }
+                TextButton(
+                    onClick = onCycleBootOrder,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = profile.bootOrder.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AetherColors.AccentCyan
+                    )
+                }
             }
 
             Row {
