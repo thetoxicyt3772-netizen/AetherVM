@@ -136,12 +136,15 @@ class QemuVmEngine(
         val hasKvmAccess = NativeBridge.safeProbeKvm() >= 12
         val hostCores = NativeBridge.safeGetCpuTopology().getOrElse(0) { 2 }.coerceAtLeast(1)
 
+        val romFile = File(firmware.dataDir, FirmwareManager.VIRTIO_ROM_ASSET_NAME)
         val launchConfig = QemuLaunchConfig(
             profile = profile,
             qemuBinaryPath = firmware.qemuBinary.absolutePath,
             efiCodePath = firmware.efiCodeFile.absolutePath,
             efiVarsPath = firmware.efiVarsFile.absolutePath,
             qmpSocketPath = socketFile.absolutePath,
+            qemuDataDir = firmware.dataDir.absolutePath,
+            virtioNetRomfile = if (romFile.exists() && romFile.length() > 0L) FirmwareManager.VIRTIO_ROM_ASSET_NAME else "",
             vncSocketPath = vncSocketFile.absolutePath,
             audioFifoPath = if (audioActive) audioFifoFile.absolutePath else null,
             tpmSocketPath = FirmwareManager.tpmSocketFile(context, profile.id).absolutePath,
