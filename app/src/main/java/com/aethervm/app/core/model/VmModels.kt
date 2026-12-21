@@ -77,9 +77,34 @@ enum class OsPreset(
     )
 }
 
-enum class GuestArch(val qemuSystem: String) {
-    AARCH64("qemu-system-aarch64"),
-    X86_64("qemu-system-x86_64")
+enum class GuestArch(val qemuSystem: String, val soName: String, val label: String) {
+    AARCH64("qemu-system-aarch64", "libqemu_system_aarch64.so", "ARM64"),
+    X86_64("qemu-system-x86_64", "libqemu_system_x86_64.so", "x86_64");
+
+    companion object {
+        fun detectFromIsoName(name: String?): GuestArch? {
+            if (name.isNullOrBlank()) return null
+            val lower = name.lowercase()
+            return when {
+                lower.contains("aarch64") || lower.contains("arm64") -> AARCH64
+                lower.contains("x86_64") || lower.contains("x64") || lower.contains("amd64") ||
+                    lower.contains("i386") || lower.contains("i686") || lower.contains("x86") -> X86_64
+                else -> null
+            }
+        }
+    }
+}
+
+enum class GuestArchOverride(val label: String) {
+    AUTO("Auto-detect"),
+    AARCH64("ARM64"),
+    X86_64("x86_64")
+}
+
+enum class FirmwareType(val label: String) {
+    AUTO("Auto"),
+    UEFI("UEFI / OVMF"),
+    SEABIOS("SeaBIOS (Legacy)")
 }
 
 enum class GpuBackend(val label: String) {
@@ -177,6 +202,8 @@ data class VmProfile(
     val pointerMode: PointerMode = PointerMode.DIRECT_TOUCH,
     val audioBufferProfile: AudioBufferProfile = AudioBufferProfile.LOW_LATENCY,
     val bootOrder: BootOrder = BootOrder.ISO_FIRST,
+    val guestArchOverride: GuestArchOverride = GuestArchOverride.AUTO,
+    val firmwareType: FirmwareType = FirmwareType.AUTO,
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
@@ -204,8 +231,12 @@ data class EngineCapabilities(
     val vulkanMajor: Int,
     val vulkanMinor: Int,
     val recommendedTier: ExecutionTier,
-    val availableTiers: List<ExecutionTier>
+    val availableTiers: List<ExecutionTier>,
+    val supportedAbis: List<String> = listOf(abi),
+    val hasQemuAarch64: Boolean = false,
+    val hasQemuX86_64: Boolean = false
 ) {
+    val isX86_64: Boolean get() = abi == "x86_64" || supportedAbis.contains("x86_64")
     val hasHardwareKvm: Boolean get() = kvmStatus >= 12
     val supportsVulkanVenus: Boolean get() = vulkanMajor > 1 || (vulkanMajor == 1 && vulkanMinor >= 2)
     val supportsVirglGles: Boolean get() = glesMajor >= 3
