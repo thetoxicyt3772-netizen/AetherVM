@@ -272,6 +272,7 @@ class QemuVmEngine(
                 )
             }
             logBuffer.append(BootLogLevel.INFO, "engine", "VM paused via QMP.")
+            Unit
         }.onFailure { err ->
             logBuffer.append(BootLogLevel.ERROR, "qmp", "Pause failed: ${err.message}")
         }
@@ -284,6 +285,7 @@ class QemuVmEngine(
         client.resume().map {
             _telemetry.update { it.copy(state = VmRunState.RUNNING) }
             logBuffer.append(BootLogLevel.INFO, "engine", "VM resumed via QMP.")
+            Unit
         }.onFailure { err ->
             logBuffer.append(BootLogLevel.ERROR, "qmp", "Resume failed: ${err.message}")
         }
@@ -313,6 +315,7 @@ class QemuVmEngine(
                 )
             }
             logBuffer.append(BootLogLevel.INFO, "snapshot", "Save state triggered: ${target.absolutePath}")
+            Unit
         }.onFailure { err ->
             _telemetry.update { it.copy(state = previousState) }
             logBuffer.append(BootLogLevel.ERROR, "snapshot", "Save state failed: ${err.message}")
