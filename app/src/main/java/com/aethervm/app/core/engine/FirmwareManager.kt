@@ -1,6 +1,7 @@
 package com.aethervm.app.core.engine
 
 import android.content.Context
+import com.aethervm.app.core.model.GuestArch
 import com.aethervm.app.core.model.QemuRuntimeStatus
 import org.json.JSONObject
 import java.io.File
@@ -13,9 +14,14 @@ import java.io.FileOutputStream
 object FirmwareManager {
 
     const val QEMU_BINARY_NAME = "libqemu_system_aarch64.so"
+    const val QEMU_X86_64_BINARY_NAME = "libqemu_system_x86_64.so"
     const val SWTPM_BINARY_NAME = "libswtpm.so"
     const val VIRTIO_ROM_ASSET_NAME = "efi-virtio.rom"
+    const val OVMF_CODE_ASSET_NAME = "OVMF_CODE.fd"
+    const val OVMF_VARS_ASSET_NAME = "OVMF_VARS.fd"
+    const val SEABIOS_ASSET_NAME = "bios-256k.bin"
     private const val ASSETS_FIRMWARE_DIR = "firmware"
+    private const val ASSETS_FIRMWARE_X86_DIR = "firmware_x86_64"
     private const val CODE_ASSET_NAME = "QEMU_EFI.fd"
     private const val VARS_ASSET_NAME = "QEMU_VARS.fd"
     private const val KEYMAPS_DIR_NAME = "keymaps"
@@ -26,11 +32,14 @@ object FirmwareManager {
         val qemuBinary: File,
         val efiCodeFile: File,
         val efiVarsFile: File,
-        val dataDir: File
+        val dataDir: File,
+        val ovmfCodeFile: File? = null,
+        val ovmfVarsFile: File? = null,
+        val hasSeaBios: Boolean = false
     )
 
-    fun qemuBinaryFile(context: Context): File =
-        File(context.applicationInfo.nativeLibraryDir, QEMU_BINARY_NAME)
+    fun qemuBinaryFile(context: Context, guestArch: GuestArch = GuestArch.AARCH64): File =
+        File(context.applicationInfo.nativeLibraryDir, guestArch.soName)
 
     fun firmwareDir(context: Context): File =
         File(context.filesDir, "firmware").apply { if (!exists()) mkdirs() }
@@ -96,8 +105,8 @@ object FirmwareManager {
     fun latestLogFile(context: Context, vmId: String): File =
         File(logsDir(context), "$vmId-latest.log")
 
-    fun varsFileForVm(context: Context, vmId: String): File =
-        File(varsDir(context), "$vmId-VARS.fd")
+    fun varsFileForVm(context: Context, vmId: String, guestArch: GuestArch = GuestArch.AARCH64): File =
+        File(varsDir(context), if (guestArch == GuestArch.X86_64) "$vmId-OVMF_VARS.fd" else "$vmId-VARS.fd")
 
     fun deleteVmArtifacts(context: Context, vmId: String) {
         runCatching { varsFileForVm(context, vmId).delete() }
@@ -108,27 +117,42 @@ object FirmwareManager {
         listSnapshotsForVm(context, vmId).forEach { runCatching { it.delete() } }
     }
 
-    fun inspectRuntime(context: Context): QemuRuntimeStatus {
-        val qemuFile = qemuBinaryFile(context)
+    fun inspectRuntime(context: Context, guestArch: GuestArch = GuestArch.AARCH64): QemuRuntimeStatus {
+        val qemuFile = qemuBinaryFile(context, guestArch)
         val exists = qemuFile.exists()
         val executable = exists && qemuFile.canExecute()
 
         val assetNames = runCatching {
             context.assets.list(ASSETS_FIRMWARE_DIR)?.toSet().orEmpty()
         }.getOrDefault(emptySet())
+        val x86AssetNames = runCatching {
+            context.assets.list(ASSETS_FIRMWARE_X86_DIR)?.toSet().orEmpty()
+        }.getOrDefault(emptySet())
 
-        val codeBundled = CODE_ASSET_NAME in assetNames
-        val varsBundled = VARS_ASSET_NAME in assetNames
+        val codeBundled = if (guestArch == GuestArch.X86_64) {
+            OVMF_CODE_ASSET_NAME in x86AssetNames || SEABIOS_ASSET_NAME in x86AssetNames
+        } else {
+            CODE_ASSET_NAME in assetNames
+        }
+        val varsBundled = if (guestArch == GuestArch.X86_64) {
+            OVMF_VARS_ASSET_NAME in x86AssetNames
+        } else {
+            VARS_ASSET_NAME in assetNames
+        }
         val manifest = readManifest(context, assetNames)
         val drmNode = hasDrmRenderNode()
 
         val missingReason = when {
             !exists ->
-                "Missing $QEMU_BINARY_NAME in nativeLibraryDir. Run GitHub Actions build-apk.yml with bundle_qemu=true."
+                "Missing ${guestArch.soName} in nativeLibraryDir for this ABI."
             !executable ->
-                "$QEMU_BINARY_NAME exists but is not executable (check useLegacyPackaging=true / ABI)."
+                "${guestArch.soName} exists but is not executable (check useLegacyPackaging=true / ABI)."
             !codeBundled ->
-                "Missing assets/$ASSETS_FIRMWARE_DIR/$CODE_ASSET_NAME (EDK2 AAVMF UEFI firmware)."
+                if (guestArch == GuestArch.X86_64) {
+                    "Missing assets/$ASSETS_FIRMWARE_X86_DIR/$OVMF_CODE_ASSET_NAME / $SEABIOS_ASSET_NAME."
+                } else {
+                    "Missing assets/$ASSETS_FIRMWARE_DIR/$CODE_ASSET_NAME (EDK2 AAVMF UEFI firmware)."
+                }
             else -> null
         }
 
@@ -152,26 +176,30 @@ object FirmwareManager {
      * Copies bundled EDK2 code/vars into app-private storage if missing and clones a dedicated
      * writable VARS pflash image for [vmId] so UEFI boot entries persist per VM.
      */
-    fun prepareForVm(context: Context, vmId: String): Result<PreparedFirmware> = runCatching {
-        val status = inspectRuntime(context)
+    fun prepareForVm(
+        context: Context,
+        vmId: String,
+        guestArch: GuestArch = GuestArch.AARCH64
+    ): Result<PreparedFirmware> = runCatching {
+        val status = inspectRuntime(context, guestArch)
         require(status.isReady) {
-            status.missingReason ?: "QEMU runtime or EDK2 firmware is not ready."
+            status.missingReason ?: "QEMU runtime or firmware is not ready for ${guestArch.label}."
         }
 
-        val codeTarget = File(firmwareDir(context), CODE_ASSET_NAME)
-        if (!codeTarget.exists() || codeTarget.length() == 0L) {
+        val fwDir = firmwareDir(context)
+        val fwAssets = runCatching { context.assets.list(ASSETS_FIRMWARE_DIR)?.toSet().orEmpty() }.getOrDefault(emptySet())
+        val codeTarget = File(fwDir, CODE_ASSET_NAME)
+        val varsTarget = varsFileForVm(context, vmId, GuestArch.AARCH64)
+        if (CODE_ASSET_NAME in fwAssets && (!codeTarget.exists() || codeTarget.length() == 0L)) {
             copyAssetAtomically(context, "$ASSETS_FIRMWARE_DIR/$CODE_ASSET_NAME", codeTarget)
             ensurePflashSize(codeTarget, codeTarget.length().coerceAtLeast(MIN_FLASH_SIZE_BYTES))
             codeTarget.setReadOnly()
         }
-
-        val varsTarget = varsFileForVm(context, vmId)
-        if (!varsTarget.exists() || varsTarget.length() == 0L) {
-            if (status.efiVarsBundled) {
+        if (guestArch == GuestArch.AARCH64 && (!varsTarget.exists() || varsTarget.length() == 0L)) {
+            if (VARS_ASSET_NAME in fwAssets) {
                 copyAssetAtomically(context, "$ASSETS_FIRMWARE_DIR/$VARS_ASSET_NAME", varsTarget)
                 ensurePflashSize(varsTarget, codeTarget.length())
             } else {
-                // Blank zero-filled writable flash matching QEMU_EFI.fd pflash geometry
                 varsTarget.parentFile?.mkdirs()
                 java.io.RandomAccessFile(varsTarget, "rw").use { raf ->
                     raf.setLength(codeTarget.length())
@@ -179,11 +207,8 @@ object FirmwareManager {
             }
         }
 
-        val fwDir = firmwareDir(context)
         val romTarget = File(fwDir, VIRTIO_ROM_ASSET_NAME)
-        if (VIRTIO_ROM_ASSET_NAME in runCatching { context.assets.list(ASSETS_FIRMWARE_DIR)?.toSet().orEmpty() }.getOrDefault(emptySet()) &&
-            (!romTarget.exists() || romTarget.length() == 0L)
-        ) {
+        if (VIRTIO_ROM_ASSET_NAME in fwAssets && (!romTarget.exists() || romTarget.length() == 0L)) {
             copyAssetAtomically(context, "$ASSETS_FIRMWARE_DIR/$VIRTIO_ROM_ASSET_NAME", romTarget)
         }
 
@@ -200,11 +225,40 @@ object FirmwareManager {
             }
         }
 
+        // Extract optional x86_64 firmware (OVMF + SeaBIOS + VGA BIOS ROMs) into shared fwDir (-L)
+        var ovmfCodeTarget: File? = null
+        var ovmfVarsTarget: File? = null
+        var hasSeaBios = false
+        val x86Assets = runCatching { context.assets.list(ASSETS_FIRMWARE_X86_DIR)?.toSet().orEmpty() }.getOrDefault(emptySet())
+        if (x86Assets.isNotEmpty()) {
+            x86Assets.forEach { name ->
+                if (name == OVMF_VARS_ASSET_NAME || name.endsWith(".json")) return@forEach
+                val target = File(fwDir, name)
+                if (!target.exists() || target.length() == 0L) {
+                    copyAssetAtomically(context, "$ASSETS_FIRMWARE_X86_DIR/$name", target)
+                }
+            }
+            if (OVMF_CODE_ASSET_NAME in x86Assets) {
+                ovmfCodeTarget = File(fwDir, OVMF_CODE_ASSET_NAME)
+            }
+            if (OVMF_VARS_ASSET_NAME in x86Assets && guestArch == GuestArch.X86_64) {
+                val vmOvmfVars = varsFileForVm(context, vmId, GuestArch.X86_64)
+                if (!vmOvmfVars.exists() || vmOvmfVars.length() == 0L) {
+                    copyAssetAtomically(context, "$ASSETS_FIRMWARE_X86_DIR/$OVMF_VARS_ASSET_NAME", vmOvmfVars)
+                }
+                ovmfVarsTarget = vmOvmfVars
+            }
+            hasSeaBios = File(fwDir, SEABIOS_ASSET_NAME).exists()
+        }
+
         PreparedFirmware(
             qemuBinary = File(status.qemuBinaryPath),
             efiCodeFile = codeTarget,
             efiVarsFile = varsTarget,
-            dataDir = fwDir
+            dataDir = fwDir,
+            ovmfCodeFile = ovmfCodeTarget,
+            ovmfVarsFile = ovmfVarsTarget,
+            hasSeaBios = hasSeaBios
         )
     }
 
