@@ -44,6 +44,43 @@ ROOT_PACKAGES_BY_VARIANT = {
     "full": ["qemu-system-aarch64", "qemu-common"],
 }
 
+ROOT_PACKAGES_BY_ABI = {
+    "arm64-v8a": {
+        "headless": ["qemu-system-aarch64-headless", "qemu-common"],
+        "full": ["qemu-system-aarch64", "qemu-common"],
+    },
+    "x86_64": {
+        "headless": ["qemu-system-x86-64-headless", "qemu-system-aarch64-headless", "qemu-common"],
+        "full": ["qemu-system-x86-64", "qemu-system-aarch64", "qemu-common"],
+    },
+}
+
+TERMUX_ARCH_BY_ABI = {
+    "arm64-v8a": "aarch64",
+    "x86_64": "x86_64",
+}
+
+QEMU_BINARIES_BY_ABI = {
+    "arm64-v8a": [
+        ("bin/qemu-system-aarch64", "libqemu_system_aarch64.so"),
+    ],
+    "x86_64": [
+        ("bin/qemu-system-x86_64", "libqemu_system_x86_64.so"),
+        ("bin/qemu-system-aarch64", "libqemu_system_aarch64.so"),
+    ],
+}
+
+X86_FIRMWARE_FILES = [
+    "bios-256k.bin",
+    "bios.bin",
+    "kvmvapic.bin",
+    "linuxboot_dma.bin",
+    "vgabios.bin",
+    "vgabios-stdvga.bin",
+    "vgabios-virtio.bin",
+    "vgabios-ramfb.bin",
+]
+
 # Fallback official Ubuntu/Debian EFI firmware package if Termux qemu-common omits .fd files.
 DEBIAN_QEMU_EFI_FALLBACK_URLS = [
     "http://ports.ubuntu.com/pool/main/e/edk2/qemu-efi-aarch64_2024.02-2ubuntu0.4_all.deb",
@@ -100,18 +137,18 @@ def download_bytes(url: str, timeout: int = 60) -> bytes:
         return resp.read()
 
 
-def fetch_packages_index() -> tuple[str, dict[str, dict[str, str]]]:
+def fetch_packages_index(termux_arch: str = "aarch64") -> tuple[str, dict[str, dict[str, str]]]:
     last_err: Exception | None = None
     for mirror in MIRRORS:
-        index_url = f"{mirror}/dists/stable/main/binary-aarch64/Packages"
-        print(f"[bundle] Fetching Termux index: {index_url}")
+        index_url = f"{mirror}/dists/stable/main/binary-{termux_arch}/Packages"
+        print(f"[bundle:{termux_arch}] Fetching Termux index: {index_url}")
         try:
             raw = download_bytes(index_url).decode("utf-8", errors="replace")
             return mirror, parse_packages_index(raw)
         except Exception as exc:
-            print(f"[bundle] Mirror failed ({mirror}): {exc}", file=sys.stderr)
+            print(f"[bundle:{termux_arch}] Mirror failed ({mirror}): {exc}", file=sys.stderr)
             last_err = exc
-    raise RuntimeError(f"All Termux mirrors failed: {last_err}")
+    raise RuntimeError(f"All Termux mirrors failed for {termux_arch}: {last_err}")
 
 
 def parse_packages_index(text: str) -> dict[str, dict[str, str]]:
@@ -247,17 +284,29 @@ DT_RPATH = 15
 DT_RUNPATH = 29
 DT_GNU_HASH = 0x6FFFFEF5
 EM_AARCH64 = 183
+EM_X86_64 = 62
+ALLOWED_MACHINES = {EM_AARCH64, EM_X86_64}
+EXPECTED_MACHINE_BY_ABI = {
+    "arm64-v8a": EM_AARCH64,
+    "x86_64": EM_X86_64,
+}
 
 
-def _parse_elf64_headers(buf: bytes | bytearray) -> tuple[list[tuple[int, int, int, int, int]], tuple[int, int] | None]:
+def _parse_elf64_headers(
+    buf: bytes | bytearray,
+    expected_machine: int | None = None,
+) -> tuple[list[tuple[int, int, int, int, int]], tuple[int, int] | None]:
     """Returns (load_segments[(p_offset, p_vaddr, p_filesz, p_memsz, p_align)], (dyn_off, dyn_sz) | None)."""
     if len(buf) < 64 or buf[:4] != b"\x7fELF":
         raise RuntimeError("Not an ELF binary")
     if buf[4] != 2 or buf[5] != 1:
         raise RuntimeError("Expected ELF64 little-endian binary")
     e_machine = struct.unpack_from("<H", buf, 18)[0]
-    if e_machine != EM_AARCH64:
-        raise RuntimeError(f"Expected EM_AARCH64 (183), got {e_machine}")
+    if expected_machine is not None:
+        if e_machine != expected_machine:
+            raise RuntimeError(f"Expected ELF machine {expected_machine}, got {e_machine}")
+    elif e_machine not in ALLOWED_MACHINES:
+        raise RuntimeError(f"Expected EM_AARCH64 (183) or EM_X86_64 (62), got {e_machine}")
     e_phoff = struct.unpack_from("<Q", buf, 32)[0]
     e_phentsize, e_phnum = struct.unpack_from("<HH", buf, 54)
 
@@ -289,15 +338,20 @@ def _read_cstr(buf: bytes | bytearray, start: int, end_limit: int) -> bytes:
     return bytes(buf[start:nul])
 
 
-def patch_elf64_in_place(elf_path: Path, rename_map: dict[str, str], soname_override: str | None = None) -> dict[str, int]:
+def patch_elf64_in_place(
+    elf_path: Path,
+    rename_map: dict[str, str],
+    soname_override: str | None = None,
+    expected_machine: int | None = None,
+) -> dict[str, int]:
     """
-    Safely patches an ELF64 AArch64 binary strictly IN PLACE:
+    Safely patches an ELF64 (AArch64 or x86_64) binary strictly IN PLACE:
       - Neutralizes DT_RUNPATH / DT_RPATH by pointing d_val -> 0 (.dynstr[0] == NUL) without touching d_tag.
       - Renames DT_NEEDED / DT_SONAME strings in place inside .dynstr (requires len(new) <= len(old)).
       - Never shifts sections, never alters/appends PT_LOAD, never touches DT_HASH or DT_GNU_HASH.
     """
     buf = bytearray(elf_path.read_bytes())
-    loads, dyn_seg = _parse_elf64_headers(buf)
+    loads, dyn_seg = _parse_elf64_headers(buf, expected_machine=expected_machine)
     if dyn_seg is None:
         raise RuntimeError(f"Missing PT_DYNAMIC segment: {elf_path}")
     dyn_off, dyn_sz = dyn_seg
@@ -368,7 +422,12 @@ def patch_elf64_in_place(elf_path: Path, rename_map: dict[str, str], soname_over
     return stats
 
 
-def verify_elf_integrity_gate(elf_paths: list[Path], lib_dir: Path) -> dict[str, object]:
+def verify_elf_integrity_gate(
+    elf_paths: list[Path],
+    lib_dir: Path,
+    expected_machine: int | None = None,
+    label: str = "arm64-v8a",
+) -> dict[str, object]:
     """
     Strict CI integrity gate run AFTER in-place patching. Fails if ANY bundled binary has:
       - PT_LOAD with (p_offset % p_align) != (p_vaddr % p_align),
@@ -387,7 +446,7 @@ def verify_elf_integrity_gate(elf_paths: list[Path], lib_dir: Path) -> dict[str,
 
     for elf_path in elf_paths:
         buf = elf_path.read_bytes()
-        loads, dyn_seg = _parse_elf64_headers(buf)
+        loads, dyn_seg = _parse_elf64_headers(buf, expected_machine=expected_machine)
         if dyn_seg is None:
             raise RuntimeError(f"Gate FAIL: missing PT_DYNAMIC in {elf_path.name}")
 
@@ -446,19 +505,19 @@ def verify_elf_integrity_gate(elf_paths: list[Path], lib_dir: Path) -> dict[str,
         "dirty_rpaths": dirty_rpaths,
     }
 
-    print(f"[gate] Checked {len(elf_paths)} bundled ELF64 AArch64 binaries")
-    print(f"[gate] Misaligned PT_LOADs (offset % align != vaddr % align): {len(misaligned_loads)}")
-    print(f"[gate] PT_LOAD align < 16 KB: {len(sub16k_loads)}")
-    print(f"[gate] Missing DT_HASH/DT_GNU_HASH: {len(missing_hash)}")
-    print(f"[gate] Dirty Termux DT_RUNPATH/DT_RPATH: {len(dirty_rpaths)}")
-    print(f"[gate] Unresolved DT_NEEDED (missing_sonames): {report['unresolved_needed']}")
+    print(f"[gate:{label}] Checked {len(elf_paths)} bundled ELF64 binaries (e_machine={expected_machine or 'any'})")
+    print(f"[gate:{label}] Misaligned PT_LOADs (offset % align != vaddr % align): {len(misaligned_loads)}")
+    print(f"[gate:{label}] PT_LOAD align < 16 KB: {len(sub16k_loads)}")
+    print(f"[gate:{label}] Missing DT_HASH/DT_GNU_HASH: {len(missing_hash)}")
+    print(f"[gate:{label}] Dirty Termux DT_RUNPATH/DT_RPATH: {len(dirty_rpaths)}")
+    print(f"[gate:{label}] Unresolved DT_NEEDED (missing_sonames): {report['unresolved_needed']}")
 
     if misaligned_loads or sub16k_loads or missing_hash or unresolved_needed or dirty_rpaths:
         raise RuntimeError(
-            "ELF integrity gate FAILED:\n"
+            f"ELF integrity gate FAILED ({label}):\n"
             + json.dumps(report, indent=2)
         )
-    print("[gate] Integrity gate: PASS")
+    print(f"[gate:{label}] Integrity gate: PASS")
     return report
 
 
@@ -504,73 +563,69 @@ def resolve_symlink_target(start: Path, lib_root: Path) -> Path | None:
     return None
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--cache-dir", type=Path, default=Path(".cache/termux-debs"))
-    parser.add_argument(
-        "--package-variant",
-        choices=sorted(ROOT_PACKAGES_BY_VARIANT.keys()),
-        default="headless",
-        help="Termux QEMU package variant ('headless' default avoids X11/GBM bloat; 'full' explores VirGL deps).",
-    )
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
-
-    for tool in ("dpkg-deb", "readelf"):
-        if not args.dry_run and shutil.which(tool) is None:
-            raise RuntimeError(f"Required tool '{tool}' not found on PATH.")
-
-    root_packages = ROOT_PACKAGES_BY_VARIANT[args.package_variant]
+def bundle_abi(abi: str, args: argparse.Namespace) -> None:
+    termux_arch = TERMUX_ARCH_BY_ABI[abi]
+    expected_machine = EXPECTED_MACHINE_BY_ABI[abi]
+    root_packages = ROOT_PACKAGES_BY_ABI[abi][args.package_variant]
     qemu_pkg_name = root_packages[0]
-    mirror, index = fetch_packages_index()
+    mirror, index = fetch_packages_index(termux_arch)
     closure = resolve_closure(index, root_packages)
-    print(f"[bundle] Variant={args.package_variant} | Resolved {len(closure)} packages: {', '.join(closure)}")
+    print(f"[bundle:{abi}] Variant={args.package_variant} | Resolved {len(closure)} packages: {', '.join(closure)}")
 
     if args.dry_run:
-        return 0
+        return
 
-    args.cache_dir.mkdir(parents=True, exist_ok=True)
-    jni_out = args.repo_root / "app/src/main/jniLibs/arm64-v8a"
+    abi_cache = args.cache_dir / termux_arch
+    abi_cache.mkdir(parents=True, exist_ok=True)
+    jni_out = args.repo_root / f"app/src/main/jniLibs/{abi}"
     fw_out = args.repo_root / "app/src/main/assets/firmware"
+    fw_x86_out = args.repo_root / "app/src/main/assets/firmware_x86_64"
     jni_out.mkdir(parents=True, exist_ok=True)
     fw_out.mkdir(parents=True, exist_ok=True)
+    if abi == "x86_64":
+        fw_x86_out.mkdir(parents=True, exist_ok=True)
+        for name in X86_FIRMWARE_FILES + ["OVMF_CODE.fd", "OVMF_VARS.fd", "qemu_bundle_manifest_x86_64.json"]:
+            (fw_x86_out / name).unlink(missing_ok=True)
+    else:
+        for name in ("QEMU_EFI.fd", "QEMU_VARS.fd", "efi-virtio.rom", "qemu_bundle_manifest.json"):
+            (fw_out / name).unlink(missing_ok=True)
+        keymaps_out = fw_out / "keymaps"
+        if keymaps_out.exists():
+            shutil.rmtree(keymaps_out)
 
-    # Clean previously bundled Termux artifacts while keeping any local files out of the way
+    # Clean previously bundled Termux artifacts for this ABI
     for existing in jni_out.glob("*.so"):
         existing.unlink()
-    for name in ("QEMU_EFI.fd", "QEMU_VARS.fd", "efi-virtio.rom", "qemu_bundle_manifest.json"):
-        (fw_out / name).unlink(missing_ok=True)
-    keymaps_out = fw_out / "keymaps"
-    if keymaps_out.exists():
-        shutil.rmtree(keymaps_out)
 
-    with tempfile.TemporaryDirectory(prefix="aethervm_qemu_") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix=f"aethervm_qemu_{abi}_") as tmp_str:
         stage = Path(tmp_str)
         for pkg in closure:
-            deb = ensure_deb(mirror, index[pkg], args.cache_dir)
+            deb = ensure_deb(mirror, index[pkg], abi_cache)
             run_cmd(["dpkg-deb", "-x", str(deb), str(stage)])
 
         usr_root = stage / TERMUX_USR
-        qemu_src = usr_root / "bin/qemu-system-aarch64"
-        if not qemu_src.exists():
-            raise RuntimeError(f"Expected binary missing inside Termux packages: {qemu_src}")
+        qemu_specs = QEMU_BINARIES_BY_ABI[abi]
+        qemu_srcs: list[tuple[Path, str]] = []
+        for rel_bin, android_bin in qemu_specs:
+            src = usr_root / rel_bin
+            if not src.exists():
+                raise RuntimeError(f"Expected binary missing inside Termux {termux_arch} packages: {src}")
+            qemu_srcs.append((src, android_bin))
 
         lib_dir = usr_root / "lib"
         if not lib_dir.is_dir():
             raise RuntimeError(f"Expected lib directory missing: {lib_dir}")
 
-        # Walk ONLY transitive DT_NEEDED libraries starting from qemu-system-aarch64
+        # Walk transitive DT_NEEDED libraries starting from ALL qemu binaries for this ABI
         needed_to_source: dict[str, Path] = {}
         needed_to_android: dict[str, str] = {}
-        used_android_names: set[str] = {"libqemu_system_aarch64.so"}
+        used_android_names: set[str] = {android_name for _, android_name in qemu_srcs}
 
         def map_name(soname: str) -> str:
             if soname in needed_to_android:
                 return needed_to_android[soname]
             candidate = normalized_android_name(soname)
             if candidate in used_android_names or candidate in ANDROID_SYSTEM_LIBS:
-                # Preserve uniqueness without exceeding the original .dynstr slot length.
                 clean = re.sub(r"[^A-Za-z0-9_]", "_", soname.replace(".so", ""))
                 if not clean.startswith("lib"):
                     clean = f"lib{clean}"
@@ -584,7 +639,9 @@ def main() -> int:
             needed_to_android[soname] = candidate
             return candidate
 
-        queue = list(get_needed_libs(qemu_src))
+        queue: list[str] = []
+        for q_src, _ in qemu_srcs:
+            queue.extend(get_needed_libs(q_src))
         visited_sonames: set[str] = set()
         missing_sonames: list[str] = []
 
@@ -597,7 +654,6 @@ def main() -> int:
             cand = lib_dir / soname
             real = resolve_symlink_target(cand, lib_dir) if cand.exists() or cand.is_symlink() else None
             if real is None:
-                # Some Termux deps (e.g. libpulsecommon-*.so) live in subdirectories like lib/pulseaudio/
                 nested_matches = [p for p in lib_dir.rglob(soname) if p.is_file() or p.is_symlink()]
                 for m in nested_matches:
                     resolved = resolve_symlink_target(m, lib_dir)
@@ -615,14 +671,19 @@ def main() -> int:
                     queue.append(child_dep)
 
         if missing_sonames:
-            print(f"[bundle] Warning: unresolved DT_NEEDED (expected system or optional): {missing_sonames}")
+            print(f"[bundle:{abi}] Warning: unresolved DT_NEEDED (expected system or optional): {missing_sonames}")
 
-        # Copy qemu-system-aarch64 + all required shared libraries into jniLibs/arm64-v8a/
-        qemu_dest = jni_out / "libqemu_system_aarch64.so"
-        shutil.copy2(qemu_src, qemu_dest)
-        qemu_dest.chmod(0o755)
+        # Copy all qemu binaries + shared libraries into jniLibs/<abi>/
+        copied_targets: list[tuple[Path, str | None]] = []
+        qemu_dests: list[Path] = []
+        for q_src, android_bin in qemu_srcs:
+            q_dest = jni_out / android_bin
+            shutil.copy2(q_src, q_dest)
+            q_dest.chmod(0o755)
+            copied_targets.append((q_dest, None))
+            qemu_dests.append(q_dest)
+        qemu_dest = qemu_dests[0]
 
-        copied_targets: list[tuple[Path, str | None]] = [(qemu_dest, None)]
         for soname, real_src in sorted(needed_to_source.items()):
             android_name = needed_to_android[soname]
             dest = jni_out / android_name
@@ -636,22 +697,32 @@ def main() -> int:
         total_soname_renamed = 0
 
         for elf_path, new_soname in copied_targets:
-            pstats = patch_elf64_in_place(elf_path, needed_to_android, soname_override=new_soname)
+            pstats = patch_elf64_in_place(
+                elf_path,
+                needed_to_android,
+                soname_override=new_soname,
+                expected_machine=expected_machine,
+            )
             total_rpaths_cleared += pstats["rpaths_neutralized"]
             total_needed_renamed += pstats["needed_renamed"]
             total_soname_renamed += pstats["soname_renamed"]
 
         print(
-            f"[bundle] In-place ELF patch complete: rpaths_neutralized={total_rpaths_cleared}, "
+            f"[bundle:{abi}] In-place ELF patch complete: rpaths_neutralized={total_rpaths_cleared}, "
             f"needed_renamed={total_needed_renamed}, soname_renamed={total_soname_renamed}"
         )
 
-        # Strict CI integrity gate (fails build on misalignment, <16KB align, missing hash, or missing DT_NEEDED)
-        gate_report = verify_elf_integrity_gate([p for p, _ in copied_targets], jni_out)
+        # Strict CI integrity gate (same checks for BOTH EM_AARCH64 and EM_X86_64)
+        gate_report = verify_elf_integrity_gate(
+            [p for p, _ in copied_targets],
+            jni_out,
+            expected_machine=expected_machine,
+            label=abi,
+        )
         align_16k = [p.name for p, _ in copied_targets]
-        align_4k = []
+        align_4k: list[str] = []
 
-        # Locate EDK2 / AAVMF firmware images inside Termux qemu-common (or fallback to Debian/Ubuntu edk2)
+        # Locate EDK2 / AAVMF firmware images inside Termux qemu-common (or fallback)
         def find_efi_files(root: Path) -> tuple[Path | None, Path | None]:
             code_candidates = [
                 root / "share/qemu/edk2-aarch64-code.fd",
@@ -679,20 +750,20 @@ def main() -> int:
 
         efi_code, efi_vars = find_efi_files(usr_root)
         edk2_source = "termux-qemu-common"
-        if efi_code is None:
-            print("[bundle] Note: Termux qemu-common omitted EDK2 .fd; fetching official qemu-efi-aarch64 fallback…")
+        if efi_code is None and abi == "arm64-v8a":
+            print(f"[bundle:{abi}] Note: Termux qemu-common omitted EDK2 .fd; fetching official qemu-efi-aarch64 fallback…")
             efi_stage = stage / "efi_fallback"
             efi_stage.mkdir(parents=True, exist_ok=True)
-            efi_deb = args.cache_dir / "qemu-efi-aarch64-fallback.deb"
+            efi_deb = abi_cache / "qemu-efi-aarch64-fallback.deb"
             if not efi_deb.exists():
                 last_efi_err: Exception | None = None
                 for url in DEBIAN_QEMU_EFI_FALLBACK_URLS:
                     try:
-                        print(f"[bundle] Downloading EFI fallback: {url}")
+                        print(f"[bundle:{abi}] Downloading EFI fallback: {url}")
                         efi_deb.write_bytes(download_bytes(url, timeout=120))
                         break
                     except Exception as exc:
-                        print(f"[bundle] EFI fallback URL failed ({url}): {exc}", file=sys.stderr)
+                        print(f"[bundle:{abi}] EFI fallback URL failed ({url}): {exc}", file=sys.stderr)
                         last_efi_err = exc
                 if not efi_deb.exists():
                     raise RuntimeError(f"Could not download fallback EDK2 firmware: {last_efi_err}")
@@ -703,35 +774,66 @@ def main() -> int:
                 efi_code = found_any[0] if found_any else None
             edk2_source = "debian-ubuntu-qemu-efi-aarch64"
 
-        if efi_code is None:
-            raise RuntimeError("Could not locate EDK2 AArch64 code firmware (.fd) in Termux or fallback packages.")
+        # Copy shared ARM64 EDK2 + ROM + keymaps when bundling arm64-v8a or if missing
+        need_shared_fw = (abi == "arm64-v8a") or not (fw_out / "QEMU_EFI.fd").exists()
+        if need_shared_fw:
+            if efi_code is None:
+                raise RuntimeError("Could not locate EDK2 AArch64 code firmware (.fd).")
+            shutil.copy2(efi_code, fw_out / "QEMU_EFI.fd")
+            if efi_vars is not None:
+                shutil.copy2(efi_vars, fw_out / "QEMU_VARS.fd")
 
-        shutil.copy2(efi_code, fw_out / "QEMU_EFI.fd")
-        if efi_vars is not None:
-            shutil.copy2(efi_vars, fw_out / "QEMU_VARS.fd")
-
-        # Bundle efi-virtio.rom and keymaps/ so QEMU -L <firmware_dir> resolves virtio-net-pci & -vnc
         virtio_rom_src = usr_root / "share/qemu/efi-virtio.rom"
         if not virtio_rom_src.exists():
             raise RuntimeError(f"Required ROM missing inside Termux qemu-common: {virtio_rom_src}")
-        shutil.copy2(virtio_rom_src, fw_out / "efi-virtio.rom")
+        if (abi == "arm64-v8a") or not (fw_out / "efi-virtio.rom").exists():
+            shutil.copy2(virtio_rom_src, fw_out / "efi-virtio.rom")
         virtio_rom_bytes = (fw_out / "efi-virtio.rom").stat().st_size
 
+        keymaps_out = fw_out / "keymaps"
         keymaps_src = usr_root / "share/qemu/keymaps"
         if not keymaps_src.is_dir():
             raise RuntimeError(f"Required keymaps directory missing inside Termux qemu-common: {keymaps_src}")
-        keymaps_out.mkdir(parents=True, exist_ok=True)
-        keymap_count = 0
-        for km in sorted(keymaps_src.iterdir()):
-            if km.is_file():
-                shutil.copy2(km, keymaps_out / km.name)
-                keymap_count += 1
+        if (abi == "arm64-v8a") or not (keymaps_out / "en-us").is_file():
+            keymaps_out.mkdir(parents=True, exist_ok=True)
+            keymap_count = 0
+            for km in sorted(keymaps_src.iterdir()):
+                if km.is_file():
+                    shutil.copy2(km, keymaps_out / km.name)
+                    keymap_count += 1
+        else:
+            keymap_count = sum(1 for km in keymaps_out.iterdir() if km.is_file())
         has_en_us = (keymaps_out / "en-us").is_file()
         if not has_en_us:
             raise RuntimeError("Required keymap 'en-us' missing after bundling keymaps/")
-        print(f"[bundle] Bundled QEMU data assets: efi-virtio.rom={virtio_rom_bytes} B, keymaps={keymap_count} (en-us={has_en_us})")
+        print(f"[bundle:{abi}] Shared QEMU data assets: efi-virtio.rom={virtio_rom_bytes} B, keymaps={keymap_count} (en-us={has_en_us})")
 
-        # Honest static capability probe inside the bundled qemu-system-aarch64 binary
+        ovmf_code_bytes = 0
+        ovmf_vars_bytes = 0
+        seabios_count = 0
+        if abi == "x86_64":
+            share_qemu = usr_root / "share/qemu"
+            ovmf_code_src = share_qemu / "edk2-x86_64-code.fd"
+            ovmf_vars_src = share_qemu / "edk2-i386-vars.fd"
+            if not ovmf_code_src.exists() or not ovmf_vars_src.exists():
+                raise RuntimeError(f"Missing OVMF firmware pair in {share_qemu}")
+            shutil.copy2(ovmf_code_src, fw_x86_out / "OVMF_CODE.fd")
+            shutil.copy2(ovmf_vars_src, fw_x86_out / "OVMF_VARS.fd")
+            ovmf_code_bytes = (fw_x86_out / "OVMF_CODE.fd").stat().st_size
+            ovmf_vars_bytes = (fw_x86_out / "OVMF_VARS.fd").stat().st_size
+            for fname in X86_FIRMWARE_FILES:
+                fsrc = share_qemu / fname
+                if fsrc.exists():
+                    shutil.copy2(fsrc, fw_x86_out / fname)
+                    seabios_count += 1
+                else:
+                    raise RuntimeError(f"Missing x86_64 BIOS/VGA ROM file in {share_qemu}: {fname}")
+            print(
+                f"[bundle:x86_64] Bundled OVMF (code={ovmf_code_bytes} B, vars={ovmf_vars_bytes} B) "
+                f"+ {seabios_count} SeaBIOS/VGA ROM files into {fw_x86_out}"
+            )
+
+        # Honest static capability probe inside the primary bundled qemu binary
         bundled_names = {p.name.lower() for p, _ in copied_targets}
         has_virgl_lib = any("virgl" in name for name in bundled_names)
         qemu_strings_raw = run_cmd(["strings", str(qemu_dest)], check=False).stdout
@@ -739,16 +841,13 @@ def main() -> int:
         has_venus_support = has_virgl_support and ("venus" in qemu_strings_raw)
         has_virtio_sound = "virtio-sound-pci" in qemu_strings_raw
 
-        edk2_version = (
-            index["edk2-aarch64"].get("Version", "unknown")
-            if "edk2-aarch64" in index
-            else f"{index.get('qemu-common', {}).get('Version', 'unknown')} ({edk2_source})"
-        )
-
+        edk2_version = f"{index.get('qemu-common', {}).get('Version', 'unknown')} ({edk2_source})"
         manifest = {
+            "abi": abi,
             "mirror": mirror,
             "package_variant": args.package_variant,
             "qemu_package": qemu_pkg_name,
+            "qemu_binaries": [b for _, b in qemu_specs],
             "qemu_version": index[qemu_pkg_name].get("Version", "unknown"),
             "edk2_version": edk2_version,
             "edk2_source": edk2_source,
@@ -758,10 +857,13 @@ def main() -> int:
             "has_virtio_sound": has_virtio_sound,
             "audio_transport": "wav-fifo-to-aaudio",
             "display_transport": "rfb-unix-to-gles3",
-            "efi_code_source": efi_code.name,
-            "efi_code_bytes": (fw_out / "QEMU_EFI.fd").stat().st_size,
+            "efi_code_source": efi_code.name if efi_code else None,
+            "efi_code_bytes": (fw_out / "QEMU_EFI.fd").stat().st_size if (fw_out / "QEMU_EFI.fd").exists() else 0,
             "efi_vars_source": efi_vars.name if efi_vars else None,
-            "efi_vars_bytes": (fw_out / "QEMU_VARS.fd").stat().st_size if efi_vars else 0,
+            "efi_vars_bytes": (fw_out / "QEMU_VARS.fd").stat().st_size if (fw_out / "QEMU_VARS.fd").exists() else 0,
+            "ovmf_code_bytes": ovmf_code_bytes,
+            "ovmf_vars_bytes": ovmf_vars_bytes,
+            "seabios_rom_count": seabios_count,
             "efi_virtio_rom_bytes": virtio_rom_bytes,
             "keymaps_count": keymap_count,
             "has_en_us_keymap": has_en_us,
@@ -774,20 +876,47 @@ def main() -> int:
             "elf_align_4kb_count": len(align_4k),
             "elf_align_4kb_sample": align_4k[:12],
         }
-        (fw_out / "qemu_bundle_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        manifest_path = (
+            fw_out / "qemu_bundle_manifest.json"
+            if abi == "arm64-v8a"
+            else fw_x86_out / "qemu_bundle_manifest_x86_64.json"
+        )
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 
-        print(f"[bundle] Bundled {len(copied_targets)} ARM64 ELF binaries into {jni_out}")
+        print(f"[bundle:{abi}] Bundled {len(copied_targets)} ELF64 binaries into {jni_out}")
         print(
-            f"[bundle] Capabilities: virgl={has_virgl_support}, venus={has_venus_support}, "
+            f"[bundle:{abi}] Capabilities: virgl={has_virgl_support}, venus={has_venus_support}, "
             f"virtio_sound={has_virtio_sound}"
         )
-        print(f"[bundle] Firmware: QEMU_EFI.fd={manifest['efi_code_bytes']} B, QEMU_VARS.fd={manifest['efi_vars_bytes']} B")
-        print(f"[bundle] ELF LOAD alignment: {len(align_16k)} x >=16KB, {len(align_4k)} x <16KB")
-        if align_4k:
-            print(
-                "[bundle] NOTE: Prebuilt Termux libraries with <16KB LOAD alignment work via "
-                "useLegacyPackaging=true on 4KB kernels, but may require 16KB-rebuilt libs on Android 15+ 16KB-page kernels."
-            )
+        print(f"[bundle:{abi}] ELF LOAD alignment: {len(align_16k)} x >=16KB, {len(align_4k)} x <16KB")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--cache-dir", type=Path, default=Path(".cache/termux-debs"))
+    parser.add_argument(
+        "--package-variant",
+        choices=sorted(ROOT_PACKAGES_BY_VARIANT.keys()),
+        default="headless",
+        help="Termux QEMU package variant ('headless' default avoids X11/GBM bloat; 'full' explores VirGL deps).",
+    )
+    parser.add_argument(
+        "--abi",
+        choices=["arm64-v8a", "x86_64", "all"],
+        default="all",
+        help="Target Android ABI(s) to bundle. No 32-bit ABIs (armeabi-v7a, x86).",
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    for tool in ("dpkg-deb", "readelf"):
+        if not args.dry_run and shutil.which(tool) is None:
+            raise RuntimeError(f"Required tool '{tool}' not found on PATH.")
+
+    target_abis = ["arm64-v8a", "x86_64"] if args.abi == "all" else [args.abi]
+    for abi in target_abis:
+        bundle_abi(abi, args)
     return 0
 
 
