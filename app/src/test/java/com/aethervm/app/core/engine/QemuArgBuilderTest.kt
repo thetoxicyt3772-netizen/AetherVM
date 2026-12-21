@@ -263,4 +263,26 @@ class QemuArgBuilderTest {
             }
         }
     }
+
+    @Test
+    fun emitsDataDirRomfileAndEnforcesUnixSocketLengthLimit() {
+        val withDataDir = QemuArgBuilder.build(
+            baseConfig().copy(
+                qemuDataDir = "/data/user/0/com.aethervm.app/files/firmware",
+                virtioNetRomfile = "efi-virtio.rom"
+            )
+        ).getOrThrow()
+        assertTrue(withDataDir.contains("-L"))
+        assertTrue(withDataDir.contains("/data/user/0/com.aethervm.app/files/firmware"))
+        assertTrue(withDataDir.contains("virtio-net-pci,netdev=net0,romfile=efi-virtio.rom"))
+
+        val emptyRom = QemuArgBuilder.build(
+            baseConfig().copy(virtioNetRomfile = "")
+        ).getOrThrow()
+        assertTrue(emptyRom.contains("virtio-net-pci,netdev=net0,romfile="))
+
+        val tooLongSock = "/data/user/0/com.aethervm.app/cache/" + "a".repeat(80) + ".sock"
+        assertTrue(QemuArgBuilder.build(baseConfig().copy(qmpSocketPath = tooLongSock)).isFailure)
+        assertTrue(QemuArgBuilder.build(baseConfig().copy(vncSocketPath = tooLongSock)).isFailure)
+    }
 }
