@@ -15,6 +15,7 @@ import android.view.Display
 import com.aethervm.app.core.model.EngineCapabilities
 import com.aethervm.app.core.model.ExecutionTier
 import com.aethervm.app.core.model.GpuVendor
+import com.aethervm.app.core.model.GuestArch
 import java.io.File
 import java.util.Locale
 
@@ -39,8 +40,11 @@ object EngineDetector {
 
     fun detect(context: Context): EngineCapabilities {
         val pm = context.packageManager
-        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
-        val isArm64 = Build.SUPPORTED_ABIS.contains("arm64-v8a")
+        val supportedAbis = Build.SUPPORTED_ABIS.toList()
+        val primaryAbi = supportedAbis.firstOrNull().orEmpty()
+        val isArm64 = supportedAbis.contains("arm64-v8a")
+        val hasQemuAarch64 = FirmwareManager.qemuBinaryFile(context, GuestArch.AARCH64).let { it.exists() && it.canExecute() }
+        val hasQemuX86_64 = FirmwareManager.qemuBinaryFile(context, GuestArch.X86_64).let { it.exists() && it.canExecute() }
 
         val cpuInfo = NativeBridge.safeGetCpuTopology()
         val totalCores = cpuInfo.getOrElse(0) { 1 }.coerceAtLeast(1)
@@ -109,7 +113,10 @@ object EngineDetector {
             vulkanMajor = vulkanMajor,
             vulkanMinor = vulkanMinor,
             recommendedTier = recommendedTier,
-            availableTiers = availableTiers
+            availableTiers = availableTiers,
+            supportedAbis = supportedAbis,
+            hasQemuAarch64 = hasQemuAarch64,
+            hasQemuX86_64 = hasQemuX86_64
         )
     }
 
