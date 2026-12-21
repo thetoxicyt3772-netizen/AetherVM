@@ -87,9 +87,10 @@ class QemuVmEngine(
             activeGpuBackend = profile.gpuBackend
         )
 
-        val runtimeStatus = FirmwareManager.inspectRuntime(context)
-        val firmware = FirmwareManager.prepareForVm(context, profile.id).getOrElse { err ->
-            failWithError(err.message ?: "Firmware/runtime preparation failed.")
+        val resolvedGuestArch = QemuArgBuilder.resolveGuestArch(profile)
+        val runtimeStatus = FirmwareManager.inspectRuntime(context, resolvedGuestArch)
+        val firmware = FirmwareManager.prepareForVm(context, profile.id, resolvedGuestArch).getOrElse { err ->
+            failWithError(err.message ?: "Firmware/runtime preparation failed for ${resolvedGuestArch.label}.")
             return@withContext Result.failure(err)
         }
 
@@ -137,12 +138,17 @@ class QemuVmEngine(
         val hostCores = NativeBridge.safeGetCpuTopology().getOrElse(0) { 2 }.coerceAtLeast(1)
 
         val romFile = File(firmware.dataDir, FirmwareManager.VIRTIO_ROM_ASSET_NAME)
+        val hostAbi = android.os.Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "arm64-v8a" }
         val launchConfig = QemuLaunchConfig(
             profile = profile,
             qemuBinaryPath = firmware.qemuBinary.absolutePath,
             efiCodePath = firmware.efiCodeFile.absolutePath,
             efiVarsPath = firmware.efiVarsFile.absolutePath,
             qmpSocketPath = socketFile.absolutePath,
+            hostAbi = hostAbi,
+            guestArch = resolvedGuestArch,
+            ovmfCodePath = firmware.ovmfCodeFile?.absolutePath,
+            ovmfVarsPath = firmware.ovmfVarsFile?.absolutePath,
             qemuDataDir = firmware.dataDir.absolutePath,
             virtioNetRomfile = if (romFile.exists() && romFile.length() > 0L) FirmwareManager.VIRTIO_ROM_ASSET_NAME else "",
             vncSocketPath = vncSocketFile.absolutePath,
