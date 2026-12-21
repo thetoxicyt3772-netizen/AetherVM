@@ -16,6 +16,8 @@ data class QemuLaunchConfig(
     val efiCodePath: String,
     val efiVarsPath: String,
     val qmpSocketPath: String,
+    val qemuDataDir: String? = null,
+    val virtioNetRomfile: String? = "efi-virtio.rom",
     val vncSocketPath: String? = null,
     val audioFifoPath: String? = null,
     val tpmSocketPath: String? = null,
@@ -50,6 +52,7 @@ object QemuArgBuilder {
 
     const val MIN_RAM_MB = 128
     const val MAX_RAM_MB = 32768
+    const val MAX_UNIX_SOCKET_PATH_BYTES = 107
     const val DEFAULT_ISO_FD_SLOT = 100
     const val DEFAULT_DRIVERS_ISO_FD_SLOT = 101
     const val AUDIO_SAMPLE_RATE_HZ = 48000
@@ -128,6 +131,14 @@ object QemuArgBuilder {
         require(config.efiCodePath.isNotBlank()) { "EDK2 code firmware path cannot be blank." }
         require(config.efiVarsPath.isNotBlank()) { "EDK2 writable VARS path cannot be blank." }
         require(config.qmpSocketPath.isNotBlank()) { "QMP socket path cannot be blank." }
+        require(config.qmpSocketPath.toByteArray(Charsets.UTF_8).size <= MAX_UNIX_SOCKET_PATH_BYTES) {
+            "QMP socket path exceeds $MAX_UNIX_SOCKET_PATH_BYTES bytes (POSIX sun_path limit): ${config.qmpSocketPath}"
+        }
+        if (!config.vncSocketPath.isNullOrBlank()) {
+            require(config.vncSocketPath.toByteArray(Charsets.UTF_8).size <= MAX_UNIX_SOCKET_PATH_BYTES) {
+                "VNC socket path exceeds $MAX_UNIX_SOCKET_PATH_BYTES bytes (POSIX sun_path limit): ${config.vncSocketPath}"
+            }
+        }
         require(p.ramMb in MIN_RAM_MB..MAX_RAM_MB) {
             "VM RAM (${p.ramMb} MB) must be between $MIN_RAM_MB and $MAX_RAM_MB MB."
         }
@@ -138,8 +149,20 @@ object QemuArgBuilder {
         val displayPlan = resolveDisplayPlan(config)
         val tpmPlan = resolveTpmPlan(config)
 
+        if (tpmPlan.attachTpm && !config.tpmSocketPath.isNullOrBlank()) {
+            require(config.tpmSocketPath.toByteArray(Charsets.UTF_8).size <= MAX_UNIX_SOCKET_PATH_BYTES) {
+                "TPM socket path exceeds $MAX_UNIX_SOCKET_PATH_BYTES bytes (POSIX sun_path limit): ${config.tpmSocketPath}"
+            }
+        }
+
         buildList {
             add(config.qemuBinaryPath)
+
+            // Search path for bundled QEMU data files (efi-virtio.rom, keymaps/en-us)
+            if (!config.qemuDataDir.isNullOrBlank()) {
+                add("-L")
+                add(config.qemuDataDir)
+            }
 
             // Explicit clean machine definition without legacy x86 defaults
             add("-nodefaults")
@@ -272,7 +295,8 @@ object QemuArgBuilder {
             add("-netdev")
             add("user,id=net0")
             add("-device")
-            add("virtio-net-pci,netdev=net0")
+            val romArg = config.virtioNetRomfile ?: ""
+            add("virtio-net-pci,netdev=net0,romfile=$romArg")
 
             // Entropy & clock accuracy
             add("-device")
