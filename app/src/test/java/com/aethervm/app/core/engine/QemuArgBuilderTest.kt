@@ -3,7 +3,10 @@ package com.aethervm.app.core.engine
 import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.ExecutionTier
+import com.aethervm.app.core.model.FirmwareType
 import com.aethervm.app.core.model.GpuBackend
+import com.aethervm.app.core.model.GuestArch
+import com.aethervm.app.core.model.GuestArchOverride
 import com.aethervm.app.core.model.OsPreset
 import com.aethervm.app.core.model.VmProfile
 import org.junit.Assert.assertEquals
@@ -284,5 +287,90 @@ class QemuArgBuilderTest {
         val tooLongSock = "/data/user/0/com.aethervm.app/cache/" + "a".repeat(80) + ".sock"
         assertTrue(QemuArgBuilder.build(baseConfig().copy(qmpSocketPath = tooLongSock)).isFailure)
         assertTrue(QemuArgBuilder.build(baseConfig().copy(vncSocketPath = tooLongSock)).isFailure)
+    }
+
+    @Test
+    fun multiAbiMatrixSelectsMachineFirmwareAndKvmSafely() {
+        // 1. arm64 host + arm64 guest (KVM when permitted, virt + EDK2)
+        val armOnArm = QemuArgBuilder.build(
+            baseConfig(profile = baseProfile(tier = ExecutionTier.ROOT_KVM), hasKvmAccess = true).copy(
+                hostAbi = "arm64-v8a",
+                guestArch = GuestArch.AARCH64
+            )
+        ).getOrThrow()
+        assertTrue(armOnArm.contains("virt,gic-version=3,highmem=on"))
+        assertTrue(armOnArm.contains("kvm"))
+        assertTrue(armOnArm.contains("host"))
+        assertTrue(armOnArm.any { it.endsWith("QEMU_EFI.fd") })
+
+        // 2. arm64 host + x86_64 guest (MUST force TCG even when hasKvmAccess=true)
+        val x64OnArm = QemuArgBuilder.build(
+            baseConfig(
+                profile = baseProfile(tier = ExecutionTier.ROOT_KVM).copy(
+                    isoDisplayName = "alpine-standard-3.20-x86_64.iso",
+                    firmwareType = FirmwareType.AUTO
+                ),
+                hasKvmAccess = true
+            ).copy(
+                hostAbi = "arm64-v8a",
+                qemuBinaryPath = "/lib/arm64-v8a/libqemu_system_x86_64.so",
+                ovmfCodePath = "/files/firmware/OVMF_CODE.fd",
+                ovmfVarsPath = "/files/vm_vars/vm-OVMF_VARS.fd"
+            )
+        ).getOrThrow()
+        assertTrue(x64OnArm.contains("q35"))
+        assertFalse(x64OnArm.contains("kvm"))
+        assertTrue(x64OnArm.any { it.startsWith("tcg,thread=multi") })
+        assertTrue(x64OnArm.contains("max"))
+        assertTrue(x64OnArm.any { it.endsWith("OVMF_CODE.fd") })
+
+        // 3. x86_64 host + x86_64 guest (KVM permitted + SeaBIOS override)
+        val x64OnX64 = QemuArgBuilder.build(
+            baseConfig(
+                profile = baseProfile(tier = ExecutionTier.ROOT_KVM).copy(
+                    guestArchOverride = GuestArchOverride.X86_64,
+                    firmwareType = FirmwareType.SEABIOS
+                ),
+                hasKvmAccess = true
+            ).copy(
+                hostAbi = "x86_64",
+                qemuBinaryPath = "/lib/x86_64/libqemu_system_x86_64.so"
+            )
+        ).getOrThrow()
+        assertTrue(x64OnX64.contains("q35"))
+        assertTrue(x64OnX64.contains("kvm"))
+        assertTrue(x64OnX64.contains("host"))
+        assertTrue(x64OnX64.contains("-bios") && x64OnX64.contains("bios-256k.bin"))
+
+        // 4. x86_64 host + arm64 guest (MUST force TCG even when hasKvmAccess=true)
+        val armOnX64 = QemuArgBuilder.build(
+            baseConfig(
+                profile = baseProfile(tier = ExecutionTier.ROOT_KVM).copy(
+                    isoDisplayName = "alpine-virt-3.25.1-aarch64.iso"
+                ),
+                hasKvmAccess = true
+            ).copy(
+                hostAbi = "x86_64",
+                qemuBinaryPath = "/lib/x86_64/libqemu_system_aarch64.so"
+            )
+        ).getOrThrow()
+        assertTrue(armOnX64.contains("virt,gic-version=3,highmem=on"))
+        assertFalse(armOnX64.contains("kvm"))
+        assertTrue(armOnX64.any { it.startsWith("tcg,thread=multi") })
+        assertTrue(armOnX64.contains("cortex-a76"))
+        assertTrue(armOnX64.any { it.endsWith("QEMU_EFI.fd") })
+
+        // Verify ISO auto-detection & manual override precedence
+        assertEquals(GuestArch.X86_64, GuestArch.detectFromIsoName("ubuntu-24.04-desktop-amd64.iso"))
+        assertEquals(GuestArch.AARCH64, GuestArch.detectFromIsoName("Fedora-ARM64.iso"))
+        assertEquals(
+            GuestArch.AARCH64,
+            QemuArgBuilder.resolveGuestArch(
+                baseProfile().copy(
+                    isoDisplayName = "ubuntu-amd64.iso",
+                    guestArchOverride = GuestArchOverride.AARCH64
+                )
+            )
+        )
     }
 }
