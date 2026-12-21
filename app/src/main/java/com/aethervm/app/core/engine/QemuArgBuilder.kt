@@ -3,7 +3,10 @@ package com.aethervm.app.core.engine
 import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.ExecutionTier
+import com.aethervm.app.core.model.FirmwareType
 import com.aethervm.app.core.model.GpuBackend
+import com.aethervm.app.core.model.GuestArch
+import com.aethervm.app.core.model.GuestArchOverride
 import com.aethervm.app.core.model.VmProfile
 
 /**
@@ -16,6 +19,10 @@ data class QemuLaunchConfig(
     val efiCodePath: String,
     val efiVarsPath: String,
     val qmpSocketPath: String,
+    val hostAbi: String = "arm64-v8a",
+    val guestArch: GuestArch? = null,
+    val ovmfCodePath: String? = null,
+    val ovmfVarsPath: String? = null,
     val qemuDataDir: String? = null,
     val virtioNetRomfile: String? = "efi-virtio.rom",
     val vncSocketPath: String? = null,
@@ -57,6 +64,33 @@ object QemuArgBuilder {
     const val DEFAULT_DRIVERS_ISO_FD_SLOT = 101
     const val AUDIO_SAMPLE_RATE_HZ = 48000
     const val AUDIO_CHANNELS = 2
+
+    fun hostMatchesGuest(hostAbi: String, guestArch: GuestArch): Boolean = when (guestArch) {
+        GuestArch.AARCH64 -> hostAbi == "arm64-v8a" || hostAbi == "aarch64"
+        GuestArch.X86_64 -> hostAbi == "x86_64"
+    }
+
+    fun resolveGuestArch(profile: VmProfile, explicitOverride: GuestArch? = null): GuestArch {
+        if (explicitOverride != null) return explicitOverride
+        return when (profile.guestArchOverride) {
+            GuestArchOverride.AARCH64 -> GuestArch.AARCH64
+            GuestArchOverride.X86_64 -> GuestArch.X86_64
+            GuestArchOverride.AUTO -> GuestArch.detectFromIsoName(profile.isoDisplayName) ?: profile.preset.arch
+        }
+    }
+
+    fun resolveFirmwareType(
+        guestArch: GuestArch,
+        requested: FirmwareType,
+        hasOvmf: Boolean
+    ): FirmwareType {
+        if (guestArch == GuestArch.AARCH64) return FirmwareType.UEFI
+        return when (requested) {
+            FirmwareType.SEABIOS -> FirmwareType.SEABIOS
+            FirmwareType.UEFI -> FirmwareType.UEFI
+            FirmwareType.AUTO -> if (hasOvmf) FirmwareType.UEFI else FirmwareType.SEABIOS
+        }
+    }
 
     fun resolveTpmPlan(config: QemuLaunchConfig): QemuTpmPlan {
         if (!config.profile.enableTpm) return QemuTpmPlan(attachTpm = false)
@@ -127,9 +161,17 @@ object QemuArgBuilder {
 
     fun build(config: QemuLaunchConfig): Result<List<String>> = runCatching {
         val p = config.profile
+        val resolvedGuestArch = resolveGuestArch(p, config.guestArch)
+        val hasOvmf = !config.ovmfCodePath.isNullOrBlank() && !config.ovmfVarsPath.isNullOrBlank()
+        val resolvedFirmware = resolveFirmwareType(resolvedGuestArch, p.firmwareType, hasOvmf)
+
         require(config.qemuBinaryPath.isNotBlank()) { "QEMU binary path cannot be blank." }
-        require(config.efiCodePath.isNotBlank()) { "EDK2 code firmware path cannot be blank." }
-        require(config.efiVarsPath.isNotBlank()) { "EDK2 writable VARS path cannot be blank." }
+        if (resolvedGuestArch == GuestArch.AARCH64) {
+            require(config.efiCodePath.isNotBlank()) { "EDK2 code firmware path cannot be blank." }
+            require(config.efiVarsPath.isNotBlank()) { "EDK2 writable VARS path cannot be blank." }
+        } else if (resolvedFirmware == FirmwareType.UEFI) {
+            require(hasOvmf) { "OVMF_CODE.fd / OVMF_VARS.fd required for x86_64 UEFI boot (switch Firmware to SeaBIOS if absent)." }
+        }
         require(config.qmpSocketPath.isNotBlank()) { "QMP socket path cannot be blank." }
         require(config.qmpSocketPath.toByteArray(Charsets.UTF_8).size <= MAX_UNIX_SOCKET_PATH_BYTES) {
             "QMP socket path exceeds $MAX_UNIX_SOCKET_PATH_BYTES bytes (POSIX sun_path limit): ${config.qmpSocketPath}"
@@ -144,7 +186,10 @@ object QemuArgBuilder {
         }
         require(p.cpuCores >= 1) { "VM CPU cores must be at least 1." }
 
-        val useKvm = config.hasKvmAccess && p.tier == ExecutionTier.ROOT_KVM
+        // Only use KVM when host ABI matches guest arch AND /dev/kvm is accessible; otherwise TCG.
+        val useKvm = config.hasKvmAccess &&
+            hostMatchesGuest(config.hostAbi, resolvedGuestArch) &&
+            p.tier == ExecutionTier.ROOT_KVM
         val smpCores = p.cpuCores.coerceAtMost(config.hostTotalCores.coerceAtLeast(1))
         val displayPlan = resolveDisplayPlan(config)
         val tpmPlan = resolveTpmPlan(config)
@@ -170,9 +215,9 @@ object QemuArgBuilder {
             add("-name")
             add(sanitizeName(p.name))
 
-            // Machine & acceleration (root KVM when permitted, otherwise non-root MTTCG)
+            // Machine & acceleration (root KVM only when host ABI == guest arch, otherwise TCG)
             add("-machine")
-            add("virt,gic-version=3,highmem=on")
+            add(if (resolvedGuestArch == GuestArch.AARCH64) "virt,gic-version=3,highmem=on" else "q35")
 
             if (useKvm) {
                 add("-accel")
@@ -183,7 +228,7 @@ object QemuArgBuilder {
                 add("-accel")
                 add("tcg,thread=multi,tb-size=${config.tbCacheMb.coerceIn(64, 2048)}")
                 add("-cpu")
-                add("cortex-a76")
+                add(if (resolvedGuestArch == GuestArch.AARCH64) "cortex-a76" else "max")
             }
 
             add("-smp")
@@ -191,11 +236,21 @@ object QemuArgBuilder {
             add("-m")
             add(p.ramMb.toString())
 
-            // EDK2 / AAVMF UEFI firmware (read-only code + writable per-VM VARS)
-            add("-drive")
-            add("if=pflash,format=raw,readonly=on,file=${config.efiCodePath}")
-            add("-drive")
-            add("if=pflash,format=raw,file=${config.efiVarsPath}")
+            // Firmware by guest arch: ARM64 -> EDK2 AAVMF; x86_64 -> OVMF or SeaBIOS
+            if (resolvedGuestArch == GuestArch.AARCH64) {
+                add("-drive")
+                add("if=pflash,format=raw,readonly=on,file=${config.efiCodePath}")
+                add("-drive")
+                add("if=pflash,format=raw,file=${config.efiVarsPath}")
+            } else if (resolvedFirmware == FirmwareType.UEFI) {
+                add("-drive")
+                add("if=pflash,format=raw,readonly=on,file=${config.ovmfCodePath}")
+                add("-drive")
+                add("if=pflash,format=raw,file=${config.ovmfVarsPath}")
+            } else {
+                add("-bios")
+                add("bios-256k.bin")
+            }
 
             // Live display: Unix-socket RFB consumed by native GLES3 / fallback software compositor
             if (displayPlan.useEglHeadless) {
