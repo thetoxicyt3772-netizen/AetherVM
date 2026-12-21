@@ -93,8 +93,9 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            // Keep executables/shared libs extracted if needed for QEMU/PRoot in Phase 2+
+            // Keep executables/shared libs extracted for QEMU execution; exclude all 32-bit ABIs.
             useLegacyPackaging = true
+            excludes += listOf("**/armeabi-v7a/**", "**/x86/**")
         }
     }
 }
