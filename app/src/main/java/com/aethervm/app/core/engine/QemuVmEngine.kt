@@ -197,16 +197,49 @@ class QemuVmEngine(
             "PATH=$nativeLibDir:/system/bin"
         )
 
-        val launchRes = NativeBridge.safeLaunchWithFds(
+        var launchRes = NativeBridge.safeLaunchWithFds(
             argv = argv.toTypedArray(),
             envp = envp,
             workDir = context.filesDir.absolutePath,
             sourceFds = sourceFds.toIntArray(),
             targetFds = targetFds.toIntArray()
         )
-        val pid = launchRes.getOrElse(0) { -1 }
-        val readFd = launchRes.getOrElse(1) { -1 }
-        val launchErr = launchRes.getOrElse(2) { 0 }
+        var pid = launchRes.getOrElse(0) { -1 }
+        var readFd = launchRes.getOrElse(1) { -1 }
+        var launchErr = launchRes.getOrElse(2) { 0 }
+
+        // Check for immediate execve failure or kernel loader SIGSEGV/ENOEXEC; fall back to linker64.
+        var needLinkerFallback = (pid <= 0 || readFd < 0)
+        if (!needLinkerFallback && pid > 0) {
+            delay(150L)
+            val earlyExit = NativeBridge.safeWaitPid(pid, noHang = true)
+            if (earlyExit == 139 || earlyExit == 126 || earlyExit == 127) {
+                logBuffer.append(
+                    BootLogLevel.WARN,
+                    "engine",
+                    "Direct execve exited early (code=$earlyExit); retrying via /system/bin/linker64."
+                )
+                runCatching { ParcelFileDescriptor.adoptFd(readFd).close() }
+                needLinkerFallback = true
+            }
+        }
+
+        if (needLinkerFallback) {
+            val linkerArgv = (listOf("/system/bin/linker64") + argv).toTypedArray()
+            launchRes = NativeBridge.safeLaunchWithFds(
+                argv = linkerArgv,
+                envp = envp,
+                workDir = context.filesDir.absolutePath,
+                sourceFds = sourceFds.toIntArray(),
+                targetFds = targetFds.toIntArray()
+            )
+            pid = launchRes.getOrElse(0) { -1 }
+            readFd = launchRes.getOrElse(1) { -1 }
+            launchErr = launchRes.getOrElse(2) { 0 }
+            if (pid > 0 && readFd >= 0) {
+                logBuffer.append(BootLogLevel.INFO, "engine", "Launched QEMU via /system/bin/linker64 fallback (pid=$pid).")
+            }
+        }
 
         if (pid <= 0 || readFd < 0) {
             NativeBridge.safeAudioStop()
