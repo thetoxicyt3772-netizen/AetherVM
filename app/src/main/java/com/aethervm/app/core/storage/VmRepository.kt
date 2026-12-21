@@ -7,8 +7,10 @@ import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.CutoutMode
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.ExecutionTier
+import com.aethervm.app.core.model.FirmwareType
 import com.aethervm.app.core.model.FpsCap
 import com.aethervm.app.core.model.GpuBackend
+import com.aethervm.app.core.model.GuestArchOverride
 import com.aethervm.app.core.model.OsPreset
 import com.aethervm.app.core.model.PointerMode
 import com.aethervm.app.core.model.VmProfile
@@ -82,6 +84,8 @@ class VmRepository(private val context: Context) {
         put("pointerMode", p.pointerMode.name)
         put("audioBufferProfile", p.audioBufferProfile.name)
         put("bootOrder", p.bootOrder.name)
+        put("guestArchOverride", p.guestArchOverride.name)
+        put("firmwareType", p.firmwareType.name)
         put("createdAtMs", p.createdAtMs)
     }
 
@@ -118,6 +122,12 @@ class VmRepository(private val context: Context) {
             bootOrder = obj.optStringOrNull("bootOrder")?.let {
                 runCatching { enumValueOf<BootOrder>(it) }.getOrNull()
             } ?: BootOrder.ISO_FIRST,
+            guestArchOverride = obj.optStringOrNull("guestArchOverride")?.let {
+                runCatching { enumValueOf<GuestArchOverride>(it) }.getOrNull()
+            } ?: GuestArchOverride.AUTO,
+            firmwareType = obj.optStringOrNull("firmwareType")?.let {
+                runCatching { enumValueOf<FirmwareType>(it) }.getOrNull()
+            } ?: FirmwareType.AUTO,
             createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis())
         )
     }.getOrNull()
