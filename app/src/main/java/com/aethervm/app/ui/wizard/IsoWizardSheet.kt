@@ -40,8 +40,11 @@ import com.aethervm.app.core.model.BootOrder
 import com.aethervm.app.core.model.CutoutMode
 import com.aethervm.app.core.model.DiskFormat
 import com.aethervm.app.core.model.EngineCapabilities
+import com.aethervm.app.core.model.FirmwareType
 import com.aethervm.app.core.model.FpsCap
 import com.aethervm.app.core.model.GpuBackend
+import com.aethervm.app.core.model.GuestArch
+import com.aethervm.app.core.model.GuestArchOverride
 import com.aethervm.app.core.model.IsoDescriptor
 import com.aethervm.app.core.model.OsPreset
 import com.aethervm.app.core.model.VmProfile
@@ -69,6 +72,8 @@ fun IsoWizardSheet(
     var aspectRatio by remember { mutableStateOf(AspectRatioPreset.NATIVE) }
     var fpsCap by remember { mutableStateOf(FpsCap.AUTO) }
     var bootOrder by remember { mutableStateOf(BootOrder.ISO_FIRST) }
+    var guestArchOverride by remember { mutableStateOf(GuestArchOverride.AUTO) }
+    var firmwareType by remember { mutableStateOf(FirmwareType.AUTO) }
     var diskFormat by remember { mutableStateOf(DiskFormat.QCOW2) }
     var diskSizeGb by remember { mutableFloatStateOf(preset.defaultDiskGb.toFloat()) }
     val maxGuestRam = (capabilities.totalRamMb - 1024L).coerceAtLeast(1024L).toFloat()
@@ -215,6 +220,46 @@ fun IsoWizardSheet(
                 }
             }
 
+            SectionLabel("2b. Guest Architecture & Firmware")
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                GuestArchOverride.entries.forEach { archOpt ->
+                    FilterChip(
+                        selected = guestArchOverride == archOpt,
+                        onClick = { guestArchOverride = archOpt },
+                        label = { Text(archOpt.label) }
+                    )
+                }
+            }
+            val detectedArch = GuestArch.detectFromIsoName(selectedIso?.displayName)
+            val effectiveArch = when (guestArchOverride) {
+                GuestArchOverride.AARCH64 -> GuestArch.AARCH64
+                GuestArchOverride.X86_64 -> GuestArch.X86_64
+                GuestArchOverride.AUTO -> detectedArch ?: preset.arch
+            }
+            if (effectiveArch == GuestArch.X86_64) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FirmwareType.entries.forEach { fw ->
+                        FilterChip(
+                            selected = firmwareType == fw,
+                            onClick = { firmwareType = fw },
+                            label = { Text(fw.label) }
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = "Detected: ${effectiveArch.label} (EDK2 UEFI • q35/OVMF/SeaBIOS available for x86_64 guests)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AetherColors.TextMuted
+                )
+            }
+
             SectionLabel("3. GPU Backend")
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -358,6 +403,8 @@ fun IsoWizardSheet(
                         aspectRatio = aspectRatio,
                         fpsCap = fpsCap,
                         bootOrder = bootOrder,
+                        guestArchOverride = guestArchOverride,
+                        firmwareType = firmwareType,
                         enableTpm = enableTpm,
                         enableSecureBoot = enableSecureBoot
                     )
