@@ -539,8 +539,11 @@ def main() -> int:
     # Clean previously bundled Termux artifacts while keeping any local files out of the way
     for existing in jni_out.glob("*.so"):
         existing.unlink()
-    for name in ("QEMU_EFI.fd", "QEMU_VARS.fd", "qemu_bundle_manifest.json"):
+    for name in ("QEMU_EFI.fd", "QEMU_VARS.fd", "efi-virtio.rom", "qemu_bundle_manifest.json"):
         (fw_out / name).unlink(missing_ok=True)
+    keymaps_out = fw_out / "keymaps"
+    if keymaps_out.exists():
+        shutil.rmtree(keymaps_out)
 
     with tempfile.TemporaryDirectory(prefix="aethervm_qemu_") as tmp_str:
         stage = Path(tmp_str)
@@ -707,6 +710,27 @@ def main() -> int:
         if efi_vars is not None:
             shutil.copy2(efi_vars, fw_out / "QEMU_VARS.fd")
 
+        # Bundle efi-virtio.rom and keymaps/ so QEMU -L <firmware_dir> resolves virtio-net-pci & -vnc
+        virtio_rom_src = usr_root / "share/qemu/efi-virtio.rom"
+        if not virtio_rom_src.exists():
+            raise RuntimeError(f"Required ROM missing inside Termux qemu-common: {virtio_rom_src}")
+        shutil.copy2(virtio_rom_src, fw_out / "efi-virtio.rom")
+        virtio_rom_bytes = (fw_out / "efi-virtio.rom").stat().st_size
+
+        keymaps_src = usr_root / "share/qemu/keymaps"
+        if not keymaps_src.is_dir():
+            raise RuntimeError(f"Required keymaps directory missing inside Termux qemu-common: {keymaps_src}")
+        keymaps_out.mkdir(parents=True, exist_ok=True)
+        keymap_count = 0
+        for km in sorted(keymaps_src.iterdir()):
+            if km.is_file():
+                shutil.copy2(km, keymaps_out / km.name)
+                keymap_count += 1
+        has_en_us = (keymaps_out / "en-us").is_file()
+        if not has_en_us:
+            raise RuntimeError("Required keymap 'en-us' missing after bundling keymaps/")
+        print(f"[bundle] Bundled QEMU data assets: efi-virtio.rom={virtio_rom_bytes} B, keymaps={keymap_count} (en-us={has_en_us})")
+
         # Honest static capability probe inside the bundled qemu-system-aarch64 binary
         bundled_names = {p.name.lower() for p, _ in copied_targets}
         has_virgl_lib = any("virgl" in name for name in bundled_names)
@@ -738,6 +762,9 @@ def main() -> int:
             "efi_code_bytes": (fw_out / "QEMU_EFI.fd").stat().st_size,
             "efi_vars_source": efi_vars.name if efi_vars else None,
             "efi_vars_bytes": (fw_out / "QEMU_VARS.fd").stat().st_size if efi_vars else 0,
+            "efi_virtio_rom_bytes": virtio_rom_bytes,
+            "keymaps_count": keymap_count,
+            "has_en_us_keymap": has_en_us,
             "missing_sonames": gate_report["unresolved_needed"],
             "integrity_gate": "PASS",
             "misaligned_loads_count": len(gate_report["misaligned_loads"]),
