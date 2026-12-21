@@ -14,16 +14,19 @@ object FirmwareManager {
 
     const val QEMU_BINARY_NAME = "libqemu_system_aarch64.so"
     const val SWTPM_BINARY_NAME = "libswtpm.so"
+    const val VIRTIO_ROM_ASSET_NAME = "efi-virtio.rom"
     private const val ASSETS_FIRMWARE_DIR = "firmware"
     private const val CODE_ASSET_NAME = "QEMU_EFI.fd"
     private const val VARS_ASSET_NAME = "QEMU_VARS.fd"
+    private const val KEYMAPS_DIR_NAME = "keymaps"
     private const val MANIFEST_ASSET_NAME = "qemu_bundle_manifest.json"
     private const val MIN_FLASH_SIZE_BYTES = 64L * 1024L * 1024L // Standard 64 MiB AAVMF pflash
 
     data class PreparedFirmware(
         val qemuBinary: File,
         val efiCodeFile: File,
-        val efiVarsFile: File
+        val efiVarsFile: File,
+        val dataDir: File
     )
 
     fun qemuBinaryFile(context: Context): File =
@@ -44,17 +47,31 @@ object FirmwareManager {
     fun socketsDir(context: Context): File =
         File(context.cacheDir, "qmp").apply { if (!exists()) mkdirs() }
 
+    /** Builds a socket file guaranteed to stay under POSIX sun_path limit (107 bytes + NUL). */
+    private fun shortSocketFile(context: Context, vmId: String, suffix: String): File {
+        val dir = socketsDir(context)
+        val direct = File(dir, "$vmId$suffix")
+        if (direct.absolutePath.toByteArray(Charsets.UTF_8).size <= QemuArgBuilder.MAX_UNIX_SOCKET_PATH_BYTES) {
+            return direct
+        }
+        val hash = java.security.MessageDigest.getInstance("SHA-1")
+            .digest(vmId.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(8)
+        return File(dir, "$hash$suffix")
+    }
+
     fun qmpSocketFile(context: Context, vmId: String): File =
-        File(socketsDir(context), "$vmId.sock")
+        shortSocketFile(context, vmId, ".sock")
 
     fun vncSocketFile(context: Context, vmId: String): File =
-        File(socketsDir(context), "$vmId-vnc.sock")
+        shortSocketFile(context, vmId, "-v.sock")
 
     fun audioFifoFile(context: Context, vmId: String): File =
-        File(socketsDir(context), "$vmId-audio.wav.fifo")
+        shortSocketFile(context, vmId, "-a.wav")
 
     fun tpmSocketFile(context: Context, vmId: String): File =
-        File(socketsDir(context), "$vmId-swtpm.sock")
+        shortSocketFile(context, vmId, "-t.sock")
 
     fun catalogDir(context: Context): File =
         File(context.filesDir, "catalog").apply { if (!exists()) mkdirs() }
@@ -162,10 +179,32 @@ object FirmwareManager {
             }
         }
 
+        val fwDir = firmwareDir(context)
+        val romTarget = File(fwDir, VIRTIO_ROM_ASSET_NAME)
+        if (VIRTIO_ROM_ASSET_NAME in runCatching { context.assets.list(ASSETS_FIRMWARE_DIR)?.toSet().orEmpty() }.getOrDefault(emptySet()) &&
+            (!romTarget.exists() || romTarget.length() == 0L)
+        ) {
+            copyAssetAtomically(context, "$ASSETS_FIRMWARE_DIR/$VIRTIO_ROM_ASSET_NAME", romTarget)
+        }
+
+        val keymapAssets = runCatching {
+            context.assets.list("$ASSETS_FIRMWARE_DIR/$KEYMAPS_DIR_NAME").orEmpty()
+        }.getOrDefault(emptyArray())
+        if (keymapAssets.isNotEmpty()) {
+            val kmDir = File(fwDir, KEYMAPS_DIR_NAME).apply { if (!exists()) mkdirs() }
+            keymapAssets.forEach { kmName ->
+                val kmTarget = File(kmDir, kmName)
+                if (!kmTarget.exists() || kmTarget.length() == 0L) {
+                    copyAssetAtomically(context, "$ASSETS_FIRMWARE_DIR/$KEYMAPS_DIR_NAME/$kmName", kmTarget)
+                }
+            }
+        }
+
         PreparedFirmware(
             qemuBinary = File(status.qemuBinaryPath),
             efiCodeFile = codeTarget,
-            efiVarsFile = varsTarget
+            efiVarsFile = varsTarget,
+            dataDir = fwDir
         )
     }
 
