@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -88,7 +89,6 @@ SKIP_PACKAGES = {
     "resolv-conf",
     "openssl-tool",
     "alsa-plugins",
-    "dbus",
 }
 
 TERMUX_USR = "data/data/com.termux/files/usr"
@@ -234,6 +234,234 @@ def min_load_align(elf_path: Path) -> int:
     return min(aligns) if aligns else 0
 
 
+# ---- Pure-Python in-place ELF64 dynamic-section patcher & verifier (zero patchelf) ----
+PT_LOAD = 1
+PT_DYNAMIC = 2
+DT_NULL = 0
+DT_NEEDED = 1
+DT_HASH = 4
+DT_STRTAB = 5
+DT_STRSZ = 10
+DT_SONAME = 14
+DT_RPATH = 15
+DT_RUNPATH = 29
+DT_GNU_HASH = 0x6FFFFEF5
+EM_AARCH64 = 183
+
+
+def _parse_elf64_headers(buf: bytes | bytearray) -> tuple[list[tuple[int, int, int, int, int]], tuple[int, int] | None]:
+    """Returns (load_segments[(p_offset, p_vaddr, p_filesz, p_memsz, p_align)], (dyn_off, dyn_sz) | None)."""
+    if len(buf) < 64 or buf[:4] != b"\x7fELF":
+        raise RuntimeError("Not an ELF binary")
+    if buf[4] != 2 or buf[5] != 1:
+        raise RuntimeError("Expected ELF64 little-endian binary")
+    e_machine = struct.unpack_from("<H", buf, 18)[0]
+    if e_machine != EM_AARCH64:
+        raise RuntimeError(f"Expected EM_AARCH64 (183), got {e_machine}")
+    e_phoff = struct.unpack_from("<Q", buf, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", buf, 54)
+
+    loads: list[tuple[int, int, int, int, int]] = []
+    dyn_seg: tuple[int, int] | None = None
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from(
+            "<IIQQQQQQ", buf, off
+        )
+        if p_type == PT_LOAD:
+            loads.append((p_offset, p_vaddr, p_filesz, p_memsz, p_align))
+        elif p_type == PT_DYNAMIC:
+            dyn_seg = (p_offset, p_filesz)
+    return loads, dyn_seg
+
+
+def _va_to_file_offset(loads: list[tuple[int, int, int, int, int]], va: int) -> int | None:
+    for p_offset, p_vaddr, p_filesz, _p_memsz, _p_align in loads:
+        if p_vaddr <= va < p_vaddr + p_filesz:
+            return p_offset + (va - p_vaddr)
+    return None
+
+
+def _read_cstr(buf: bytes | bytearray, start: int, end_limit: int) -> bytes:
+    nul = buf.find(b"\x00", start, end_limit)
+    if nul == -1:
+        raise RuntimeError(f"Unterminated string in .dynstr at offset {start}")
+    return bytes(buf[start:nul])
+
+
+def patch_elf64_in_place(elf_path: Path, rename_map: dict[str, str], soname_override: str | None = None) -> dict[str, int]:
+    """
+    Safely patches an ELF64 AArch64 binary strictly IN PLACE:
+      - Neutralizes DT_RUNPATH / DT_RPATH by pointing d_val -> 0 (.dynstr[0] == NUL) without touching d_tag.
+      - Renames DT_NEEDED / DT_SONAME strings in place inside .dynstr (requires len(new) <= len(old)).
+      - Never shifts sections, never alters/appends PT_LOAD, never touches DT_HASH or DT_GNU_HASH.
+    """
+    buf = bytearray(elf_path.read_bytes())
+    loads, dyn_seg = _parse_elf64_headers(buf)
+    if dyn_seg is None:
+        raise RuntimeError(f"Missing PT_DYNAMIC segment: {elf_path}")
+    dyn_off, dyn_sz = dyn_seg
+
+    strtab_va: int | None = None
+    strtab_sz = 0
+    dyn_entries: list[tuple[int, int, int]] = []
+    for pos in range(dyn_off, dyn_off + dyn_sz, 16):
+        d_tag, d_val = struct.unpack_from("<qQ", buf, pos)
+        dyn_entries.append((pos, d_tag, d_val))
+        if d_tag == DT_STRTAB:
+            strtab_va = d_val
+        elif d_tag == DT_STRSZ:
+            strtab_sz = d_val
+        elif d_tag == DT_NULL:
+            break
+
+    if strtab_va is None or strtab_sz <= 0:
+        raise RuntimeError(f"Missing DT_STRTAB/DT_STRSZ: {elf_path}")
+    strtab_off = _va_to_file_offset(loads, strtab_va)
+    if strtab_off is None:
+        raise RuntimeError(f"Could not map DT_STRTAB vaddr {hex(strtab_va)} in {elf_path}")
+    strtab_end = strtab_off + strtab_sz
+    if buf[strtab_off] != 0:
+        raise RuntimeError(f"ELF spec violation: .dynstr[0] is non-zero in {elf_path}")
+
+    stats = {"rpaths_neutralized": 0, "needed_renamed": 0, "soname_renamed": 0}
+    # Map old_string_offset -> (old_bytes, new_bytes) so identical offsets aren't clobbered ambiguously.
+    pending_writes: dict[int, tuple[bytes, bytes]] = {}
+
+    for pos, d_tag, d_val in dyn_entries:
+        if d_tag in (DT_RUNPATH, DT_RPATH):
+            if d_val != 0:
+                # Point d_val to .dynstr[0] (guaranteed NUL byte) — leaves d_tag intact so parsing continues.
+                struct.pack_into("<Q", buf, pos + 8, 0)
+                stats["rpaths_neutralized"] += 1
+        elif d_tag in (DT_NEEDED, DT_SONAME):
+            if d_val >= strtab_sz:
+                raise RuntimeError(f"DT string offset out of bounds in {elf_path}: {d_val}")
+            old_b = _read_cstr(buf, strtab_off + d_val, strtab_end)
+            old_s = old_b.decode("utf-8", errors="strict")
+            new_s = rename_map.get(old_s)
+            if d_tag == DT_SONAME and new_s is None and soname_override and soname_override != old_s:
+                new_s = soname_override
+            if new_s is None or new_s == old_s:
+                continue
+            new_b = new_s.encode("utf-8")
+            if len(new_b) > len(old_b):
+                raise RuntimeError(
+                    f"In-place rename overflow in {elf_path.name}: '{old_s}' ({len(old_b)}B) -> '{new_s}' ({len(new_b)}B)"
+                )
+            if d_val > 0 and buf[strtab_off + d_val - 1] != 0:
+                raise RuntimeError(
+                    f"Refusing to overwrite suffix-merged .dynstr entry '{old_s}' at {d_val} in {elf_path.name}"
+                )
+            pending_writes[d_val] = (old_b, new_b)
+            if d_tag == DT_NEEDED:
+                stats["needed_renamed"] += 1
+            else:
+                stats["soname_renamed"] += 1
+
+    # Write renamed strings strictly inside their original .dynstr slots (padded with NUL).
+    for d_val, (old_b, new_b) in pending_writes.items():
+        slot_start = strtab_off + d_val
+        buf[slot_start : slot_start + len(old_b)] = new_b + b"\x00" * (len(old_b) - len(new_b))
+
+    elf_path.write_bytes(buf)
+    return stats
+
+
+def verify_elf_integrity_gate(elf_paths: list[Path], lib_dir: Path) -> dict[str, object]:
+    """
+    Strict CI integrity gate run AFTER in-place patching. Fails if ANY bundled binary has:
+      - PT_LOAD with (p_offset % p_align) != (p_vaddr % p_align),
+      - PT_LOAD with p_align < 0x4000 (16 KB),
+      - Missing both DT_HASH and DT_GNU_HASH,
+      - Unresolved DT_NEEDED outside ANDROID_SYSTEM_LIBS and lib_dir,
+      - Residual /data/data/com.termux in DT_RUNPATH/DT_RPATH.
+    """
+    misaligned_loads: list[str] = []
+    sub16k_loads: list[str] = []
+    missing_hash: list[str] = []
+    unresolved_needed: list[str] = []
+    dirty_rpaths: list[str] = []
+
+    available_libs = {p.name for p in lib_dir.glob("*.so")} | ANDROID_SYSTEM_LIBS
+
+    for elf_path in elf_paths:
+        buf = elf_path.read_bytes()
+        loads, dyn_seg = _parse_elf64_headers(buf)
+        if dyn_seg is None:
+            raise RuntimeError(f"Gate FAIL: missing PT_DYNAMIC in {elf_path.name}")
+
+        for p_offset, p_vaddr, _p_filesz, _p_memsz, p_align in loads:
+            if p_align < 0x4000:
+                sub16k_loads.append(f"{elf_path.name}(align={hex(p_align)})")
+            if p_align > 0 and (p_offset % p_align) != (p_vaddr % p_align):
+                misaligned_loads.append(
+                    f"{elf_path.name}(off={hex(p_offset)},va={hex(p_vaddr)},align={hex(p_align)})"
+                )
+
+        dyn_off, dyn_sz = dyn_seg
+        has_hash = False
+        has_gnu_hash = False
+        strtab_va: int | None = None
+        strtab_sz = 0
+        entries: list[tuple[int, int]] = []
+
+        for pos in range(dyn_off, dyn_off + dyn_sz, 16):
+            d_tag, d_val = struct.unpack_from("<qQ", buf, pos)
+            entries.append((d_tag, d_val))
+            if d_tag == DT_HASH:
+                has_hash = True
+            elif d_tag == DT_GNU_HASH:
+                has_gnu_hash = True
+            elif d_tag == DT_STRTAB:
+                strtab_va = d_val
+            elif d_tag == DT_STRSZ:
+                strtab_sz = d_val
+            elif d_tag == DT_NULL:
+                break
+
+        if not (has_hash or has_gnu_hash):
+            missing_hash.append(elf_path.name)
+
+        if strtab_va is not None and strtab_sz > 0:
+            strtab_off = _va_to_file_offset(loads, strtab_va)
+            if strtab_off is not None:
+                strtab_end = strtab_off + strtab_sz
+                for d_tag, d_val in entries:
+                    if d_tag == DT_NEEDED and d_val < strtab_sz:
+                        dep = _read_cstr(buf, strtab_off + d_val, strtab_end).decode("utf-8", errors="replace")
+                        if dep not in available_libs:
+                            unresolved_needed.append(f"{dep} (needed by {elf_path.name})")
+                    elif d_tag in (DT_RUNPATH, DT_RPATH) and d_val < strtab_sz:
+                        rp = _read_cstr(buf, strtab_off + d_val, strtab_end).decode("utf-8", errors="replace")
+                        if "/data/data/com.termux" in rp:
+                            dirty_rpaths.append(f"{elf_path.name}({rp})")
+
+    report = {
+        "checked_count": len(elf_paths),
+        "misaligned_loads": misaligned_loads,
+        "sub16k_loads": sub16k_loads,
+        "missing_hash": missing_hash,
+        "unresolved_needed": sorted(set(unresolved_needed)),
+        "dirty_rpaths": dirty_rpaths,
+    }
+
+    print(f"[gate] Checked {len(elf_paths)} bundled ELF64 AArch64 binaries")
+    print(f"[gate] Misaligned PT_LOADs (offset % align != vaddr % align): {len(misaligned_loads)}")
+    print(f"[gate] PT_LOAD align < 16 KB: {len(sub16k_loads)}")
+    print(f"[gate] Missing DT_HASH/DT_GNU_HASH: {len(missing_hash)}")
+    print(f"[gate] Dirty Termux DT_RUNPATH/DT_RPATH: {len(dirty_rpaths)}")
+    print(f"[gate] Unresolved DT_NEEDED (missing_sonames): {report['unresolved_needed']}")
+
+    if misaligned_loads or sub16k_loads or missing_hash or unresolved_needed or dirty_rpaths:
+        raise RuntimeError(
+            "ELF integrity gate FAILED:\n"
+            + json.dumps(report, indent=2)
+        )
+    print("[gate] Integrity gate: PASS")
+    return report
+
+
 def normalized_android_name(soname: str) -> str:
     """
     Converts versioned ELF names like `libglib-2.0.so.0.8000.0` or `libglib-2.0.so.0`
@@ -289,7 +517,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    for tool in ("dpkg-deb", "patchelf", "readelf"):
+    for tool in ("dpkg-deb", "readelf"):
         if not args.dry_run and shutil.which(tool) is None:
             raise RuntimeError(f"Required tool '{tool}' not found on PATH.")
 
@@ -339,11 +567,16 @@ def main() -> int:
                 return needed_to_android[soname]
             candidate = normalized_android_name(soname)
             if candidate in used_android_names or candidate in ANDROID_SYSTEM_LIBS:
-                # Preserve uniqueness with full mangled version suffix
+                # Preserve uniqueness without exceeding the original .dynstr slot length.
                 clean = re.sub(r"[^A-Za-z0-9_]", "_", soname.replace(".so", ""))
                 if not clean.startswith("lib"):
                     clean = f"lib{clean}"
                 candidate = f"{clean}.so"
+            if len(candidate.encode("utf-8")) > len(soname.encode("utf-8")) or candidate in used_android_names:
+                digest = hashlib.sha1(soname.encode("utf-8")).hexdigest()[: max(2, len(soname) - 6)]
+                candidate = f"lib{digest}.so"
+                if len(candidate.encode("utf-8")) > len(soname.encode("utf-8")):
+                    raise RuntimeError(f"Cannot safely shorten colliding soname '{soname}' in place.")
             used_android_names.add(candidate)
             needed_to_android[soname] = candidate
             return candidate
@@ -394,32 +627,26 @@ def main() -> int:
             dest.chmod(0o644)
             copied_targets.append((dest, android_name))
 
-        # Patch RUNPATH, SONAME, and versioned DT_NEEDED entries safely
-        align_4k: list[str] = []
-        align_16k: list[str] = []
+        # Patch RUNPATH/RPATH, SONAME, and versioned DT_NEEDED strictly IN PLACE (no patchelf).
+        total_rpaths_cleared = 0
+        total_needed_renamed = 0
+        total_soname_renamed = 0
 
         for elf_path, new_soname in copied_targets:
-            if not is_elf_aarch64(elf_path):
-                raise RuntimeError(f"Bundled file is not ELF64 AArch64: {elf_path}")
+            pstats = patch_elf64_in_place(elf_path, needed_to_android, soname_override=new_soname)
+            total_rpaths_cleared += pstats["rpaths_neutralized"]
+            total_needed_renamed += pstats["needed_renamed"]
+            total_soname_renamed += pstats["soname_renamed"]
 
-            # Clear Termux hardcoded RUNPATH so Android linker uses LD_LIBRARY_PATH=$nativeLibDir
-            run_cmd(["patchelf", "--remove-rpath", str(elf_path)], check=False)
+        print(
+            f"[bundle] In-place ELF patch complete: rpaths_neutralized={total_rpaths_cleared}, "
+            f"needed_renamed={total_needed_renamed}, soname_renamed={total_soname_renamed}"
+        )
 
-            if new_soname:
-                run_cmd(["patchelf", "--set-soname", new_soname, str(elf_path)], check=False)
-
-            for dep in get_needed_libs(elf_path):
-                if dep in needed_to_android and needed_to_android[dep] != dep:
-                    run_cmd(
-                        ["patchelf", "--replace-needed", dep, needed_to_android[dep], str(elf_path)],
-                        check=True,
-                    )
-
-            align = min_load_align(elf_path)
-            if align >= 0x4000:
-                align_16k.append(elf_path.name)
-            else:
-                align_4k.append(elf_path.name)
+        # Strict CI integrity gate (fails build on misalignment, <16KB align, missing hash, or missing DT_NEEDED)
+        gate_report = verify_elf_integrity_gate([p for p, _ in copied_targets], jni_out)
+        align_16k = [p.name for p, _ in copied_targets]
+        align_4k = []
 
         # Locate EDK2 / AAVMF firmware images inside Termux qemu-common (or fallback to Debian/Ubuntu edk2)
         def find_efi_files(root: Path) -> tuple[Path | None, Path | None]:
@@ -511,7 +738,11 @@ def main() -> int:
             "efi_code_bytes": (fw_out / "QEMU_EFI.fd").stat().st_size,
             "efi_vars_source": efi_vars.name if efi_vars else None,
             "efi_vars_bytes": (fw_out / "QEMU_VARS.fd").stat().st_size if efi_vars else 0,
-            "missing_sonames": missing_sonames,
+            "missing_sonames": gate_report["unresolved_needed"],
+            "integrity_gate": "PASS",
+            "misaligned_loads_count": len(gate_report["misaligned_loads"]),
+            "missing_hash_count": len(gate_report["missing_hash"]),
+            "dirty_rpaths_count": len(gate_report["dirty_rpaths"]),
             "elf_align_16kb_count": len(align_16k),
             "elf_align_4kb_count": len(align_4k),
             "elf_align_4kb_sample": align_4k[:12],
