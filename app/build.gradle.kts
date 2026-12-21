@@ -16,10 +16,6 @@ android {
         versionCode = 4
         versionName = "0.4.0-phase4"
 
-        ndk {
-            abiFilters += "arm64-v8a"
-        }
-
         externalNativeBuild {
             cmake {
                 arguments += listOf(
@@ -28,6 +24,15 @@ android {
                 )
                 cppFlags += listOf("-std=c++20", "-O2", "-Wall", "-Wextra")
             }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = true
         }
     }
 
